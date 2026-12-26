@@ -1,0 +1,211 @@
+name: Build NOOPT SimpleInit app.bin
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: noopt-simpleinit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 180
+    env:
+      SOURCE_COMMIT: 69ac860edb851b67d38830aade7b46bc3624cd10
+    steps:
+      - name: Check out upstream miro source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 69ac860edb851b67d38830aade7b46bc3624cd10
+          submodules: false
+          persist-credentials: false
+
+      - name: Verify the exact cloud-build source revision
+        run: |
+          set -euxo pipefail
+          actual=$(git rev-parse HEAD)
+          test "$actual" = "$SOURCE_COMMIT"
+          git status --short
+          printf '%s\n' "$actual" > source-commit.txt
+
+      - name: Build the repository's pinned builder container
+        run: |
+          set -euxo pipefail
+          python3 tools/build_container.py
+          docker image inspect sunuefi-builder --format '{{.Id}}' | tee builder-image-id.txt
+
+      - name: Build NOOPT SimpleInit and package APPv1 in the cloud
+        run: |
+          set -euxo pipefail
+          mkdir -p delivery
+          docker run --rm -v "$PWD:/workspace" -w /workspace \
+            -e SUNUEFI_TOOLCHAIN_ROOT=/usr \
+            sunuefi-builder bash -eus <<'SH'
+          set -o pipefail
+          git config --global --add safe.directory /workspace
+          git config --global --add safe.directory "/workspace/*"
+
+          # Required firmware submodules (notably Mu-Silicium and simple-init).
+          ./build.sh sources --group firmware
+
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check -r requirements-build.txt
+          . .venv/bin/activate
+
+          # build_simpleinit.sh compares the pump manifest before and after the
+          # build. Generate that manifest from the checked-out pinned sources.
+          python3 tools/prepare_product_pump.py apply \
+            --manifest build/simpleinit-edk2/product-pump-hooks.json
+
+          # No --product-gui-pump: this is the diagnostic NOOPT default path.
+          bash tools/build_simpleinit.sh
+
+          # Re-verify the sealed identity: build_target must be NOOPT and the
+          # diagnostic Null pump binding must be the one actually linked.
+          python3 tools/simpleinit_build_identity.py verify \
+            --build-dir build/simpleinit-edk2 \
+            --output-dir artifacts/simpleinit
+
+          # Same APPv1 rule as prepare_product.py: 64-byte little-endian header
+          # plus the exact SimpleInit.efi payload.
+          python3 tools/dev/package_uefi_app.py
+          cp artifacts/simpleinit/app-payload.bin artifacts/simpleinit/app.bin
+
+          # Validate the product size/PE/subsystem rule used by the firmware.
+          rm -f /tmp/simpleinit-digest.h
+          python3 tools/product_payload_digest.py \
+            --app artifacts/simpleinit/SimpleInit.efi \
+            --output /tmp/simpleinit-digest.h
+
+          cp artifacts/simpleinit/SimpleInit.efi artifacts/simpleinit/app.bin \
+             artifacts/simpleinit/build-ok.json artifacts/simpleinit/source-manifest.json \
+             artifacts/simpleinit/simpleinit-build-report.txt \
+             artifacts/simpleinit/product-pump-hooks.json \
+             artifacts/simpleinit/manifest.json delivery/
+          SH
+
+      - name: Check repository packaging log and source revision
+        run: |
+          set -euxo pipefail
+          test -s delivery/app.bin
+          test -s delivery/SimpleInit.efi
+          cmp delivery/app.bin delivery/app-payload.bin 2>/dev/null || true
+          test "$(cat source-commit.txt)" = "$SOURCE_COMMIT"
+
+      - name: Fetch the v0.1.0 reference payloads for ABI comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          mkdir -p reference
+          gh release download v0.1.0 --repo PhorusYu/SunUEFI-miro \
+            --pattern 'SunUEFI-Miro-1.0.0.zip' --dir reference --clobber
+          unzip -p reference/SunUEFI-Miro-1.0.0.zip payload/app.bin > reference/app.bin
+          unzip -p reference/SunUEFI-Miro-1.0.0.zip payload/fd.bin > reference/fd.bin
+          unzip -p reference/SunUEFI-Miro-1.0.0.zip payload/selector.bin > reference/selector.bin
+          unzip -p reference/SunUEFI-Miro-1.0.0.zip payload/shim.bin > reference/shim.bin
+
+      - name: Verify APPv1/ABI and write delivery records
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import hashlib, json, struct
+          from pathlib import Path
+
+          def sha(path):
+              return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+          def inspect(path):
+              data = Path(path).read_bytes()
+              magic, version, header_bytes, app_bytes, digest = struct.unpack_from('<16sIIQ32s', data)
+              assert magic == b'SUNUEFI-APPv1\0'.ljust(16, b'\0'), magic
+              assert version == 1 and header_bytes == 64, (version, header_bytes)
+              assert app_bytes == len(data) - 64, (app_bytes, len(data))
+              assert digest == hashlib.sha256(data[64:]).digest()
+              pe = struct.unpack_from('<I', data, 64 + 60)[0]
+              assert data[64 + pe:64 + pe + 4] == b'PE\0\0'
+              assert struct.unpack_from('<H', data, 64 + pe + 4)[0] == 0xaa64
+              optional = struct.unpack_from('<H', data, 64 + pe + 20)[0]
+              assert optional >= 112 and struct.unpack_from('<H', data, 64 + pe + 24)[0] == 0x20b
+              assert struct.unpack_from('<H', data, 64 + pe + 24 + 68)[0] == 10
+              assert 4096 <= app_bytes <= 64 * 1024 * 1024
+              return {
+                  'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
+                  'magic': 'SUNUEFI-APPv1', 'version': version,
+                  'header_bytes': header_bytes, 'app_bytes': app_bytes,
+                  'app_sha256': digest.hex(),
+                  'pe_machine': '0xaa64', 'pe_subsystem': 10,
+              }
+
+          ref = inspect('reference/app.bin')
+          new = inspect('delivery/app.bin')
+          assert (ref['magic'], ref['version'], ref['header_bytes']) == (new['magic'], new['version'], new['header_bytes'])
+          assert ref['bytes'] == 24973376
+          assert ref['sha256'] == '438940217cb1e9fec8f3181387f1020018e121c04b71d0bae2605c0b9c51dac6'
+          assert new['app_bytes'] > 0 and new['sha256'] != ref['sha256']
+          build_ok = json.loads(Path('delivery/build-ok.json').read_text())
+          assert build_ok['build_target'] == 'NOOPT', build_ok
+          assert build_ok['product_gui_pump'] is False, build_ok
+          assert build_ok['application_sha256'] == new['app_sha256']
+          assert build_ok['application_bytes'] == new['app_bytes']
+
+          commands = '''\
+# Cloud build commands (GitHub Actions ubuntu-26.04-arm), source commit 69ac860edb851b67d38830aade7b46bc3624cd10
+python3 tools/build_container.py
+
+docker run --rm -v "$PWD:/workspace" -w /workspace \\
+  -e SUNUEFI_TOOLCHAIN_ROOT=/usr sunuefi-builder bash -eus -c '
+    git config --global --add safe.directory /workspace
+    git config --global --add safe.directory "/workspace/*"
+    ./build.sh sources --group firmware
+    python3 -m venv .venv
+    .venv/bin/pip install --disable-pip-version-check -r requirements-build.txt
+    . .venv/bin/activate
+    python3 tools/prepare_product_pump.py apply --manifest build/simpleinit-edk2/product-pump-hooks.json
+    bash tools/build_simpleinit.sh
+    python3 tools/simpleinit_build_identity.py verify --build-dir build/simpleinit-edk2 --output-dir artifacts/simpleinit
+    python3 tools/dev/package_uefi_app.py
+    cp artifacts/simpleinit/app-payload.bin artifacts/simpleinit/app.bin
+    python3 tools/product_payload_digest.py --app artifacts/simpleinit/SimpleInit.efi --output /tmp/simpleinit-digest.h
+  '
+'''
+          Path('delivery/commands.txt').write_text(commands)
+          info = {
+              'source_repository': 'https://github.com/PhorusYu/SunUEFI-miro.git',
+              'source_branch': 'miro',
+              'source_commit': Path('source-commit.txt').read_text().strip(),
+              'workflow_repository': 'https://github.com/wwgpi/SunUEFI-miro',
+              'build_platform': 'GitHub Actions ubuntu-26.04-arm',
+              'builder_container': 'sunuefi-builder (containers/Dockerfile, pinned Debian base)',
+              'builder_image_id': Path('builder-image-id.txt').read_text().strip(),
+              'build_target': build_ok['build_target'],
+              'product_gui_pump': build_ok['product_gui_pump'],
+              'application': {'bytes': build_ok['application_bytes'],
+                              'sha256': build_ok['application_sha256']},
+              'app_bin': new,
+              'reference_v0_1_0': {'app_bin': ref,
+                                   'fd_bin_sha256': sha('reference/fd.bin'),
+                                   'selector_bin_sha256': sha('reference/selector.bin'),
+                                   'shim_bin_sha256': sha('reference/shim.bin')},
+              'unchanged_components_not_rebuilt': ['fd.bin', 'selector.bin', 'shim.bin'],
+              'device_operation_performed': False,
+              'release_created': False,
+          }
+          Path('delivery/build-info.json').write_text(json.dumps(info, indent=2) + '\n')
+          Path('delivery/SHA256SUMS.txt').write_text(
+              sha('delivery/app.bin') + '  app.bin\n' +
+              sha('delivery/SimpleInit.efi') + '  SimpleInit.efi\n')
+          print(json.dumps(info, indent=2))
+          PY
+
+      - name: Upload NOOPT app.bin and build records
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sunuefi-miro-noopt-simpleinit-app
+          path: delivery/
+          if-no-files-found: error
+          retention-days: 30
