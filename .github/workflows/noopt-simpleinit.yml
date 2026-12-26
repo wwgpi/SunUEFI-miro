@@ -74,10 +74,17 @@ jobs:
             --build-dir build/simpleinit-edk2 \
             --output-dir artifacts/simpleinit
 
-          # Same APPv1 rule as prepare_product.py: 64-byte little-endian header
-          # plus the exact SimpleInit.efi payload.
-          python3 tools/dev/package_uefi_app.py
-          cp artifacts/simpleinit/app-payload.bin artifacts/simpleinit/app.bin
+          # Same APPv1 envelope as tools/prepare_product.py: a 64-byte
+          # little-endian header followed by the exact SimpleInit.efi payload.
+          python3 - <<'PY'
+          import hashlib
+          import struct
+          from pathlib import Path
+          raw = Path('artifacts/simpleinit/SimpleInit.efi').read_bytes()
+          header = struct.pack('<16sIIQ32s', b'SUNUEFI-APPv1\0', 1, 64,
+                               len(raw), hashlib.sha256(raw).digest())
+          Path('artifacts/simpleinit/app.bin').write_bytes(header + raw)
+          PY
 
           # Validate the product size/PE/subsystem rule used by the firmware.
           rm -f /tmp/simpleinit-digest.h
@@ -88,8 +95,7 @@ jobs:
           cp artifacts/simpleinit/SimpleInit.efi artifacts/simpleinit/app.bin \
              artifacts/simpleinit/build-ok.json artifacts/simpleinit/source-manifest.json \
              artifacts/simpleinit/simpleinit-build-report.txt \
-             artifacts/simpleinit/product-pump-hooks.json \
-             artifacts/simpleinit/manifest.json delivery/
+             artifacts/simpleinit/product-pump-hooks.json delivery/
           SH
 
       - name: Check repository packaging log and source revision
@@ -116,7 +122,7 @@ jobs:
         run: |
           set -euxo pipefail
           python3 - <<'PY'
-          import hashlib, json, struct
+          import hashlib, json, os, struct
           from pathlib import Path
 
           def sha(path):
@@ -157,24 +163,36 @@ jobs:
           assert build_ok['application_bytes'] == new['app_bytes']
 
           commands = '''\
-          # Cloud build commands (GitHub Actions ubuntu-26.04-arm), source commit 69ac860edb851b67d38830aade7b46bc3624cd10
+          # Commands executed by this cloud workflow (ubuntu-26.04-arm),
+          # against PhorusYu/SunUEFI-miro commit 69ac860edb851b67d38830aade7b46bc3624cd10.
           python3 tools/build_container.py
-          
-          docker run --rm -v "$PWD:/workspace" -w /workspace \\
-            -e SUNUEFI_TOOLCHAIN_ROOT=/usr sunuefi-builder bash -eus -c '
-              git config --global --add safe.directory /workspace
-              git config --global --add safe.directory "/workspace/*"
-              ./build.sh sources --group firmware
-              python3 -m venv .venv
-              .venv/bin/pip install --disable-pip-version-check -r requirements-build.txt
-              . .venv/bin/activate
-              python3 tools/prepare_product_pump.py apply --manifest build/simpleinit-edk2/product-pump-hooks.json
-              bash tools/build_simpleinit.sh
-              python3 tools/simpleinit_build_identity.py verify --build-dir build/simpleinit-edk2 --output-dir artifacts/simpleinit
-              python3 tools/dev/package_uefi_app.py
-              cp artifacts/simpleinit/app-payload.bin artifacts/simpleinit/app.bin
-              python3 tools/product_payload_digest.py --app artifacts/simpleinit/SimpleInit.efi --output /tmp/simpleinit-digest.h
-            '
+
+          docker run --rm -i -v "$PWD:/workspace" -w /workspace \
+            -e SUNUEFI_TOOLCHAIN_ROOT=/usr sunuefi-builder bash -eus <<'SH'
+          git config --global --add safe.directory /workspace
+          git config --global --add safe.directory "/workspace/*"
+          ./build.sh sources --group firmware
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check -r requirements-build.txt
+          . .venv/bin/activate
+          python3 tools/prepare_product_pump.py apply --manifest build/simpleinit-edk2/product-pump-hooks.json
+          bash tools/build_simpleinit.sh
+          python3 tools/simpleinit_build_identity.py verify --build-dir build/simpleinit-edk2 --output-dir artifacts/simpleinit
+          python3 - <<'PY'
+          import hashlib, struct
+          from pathlib import Path
+          raw = Path('artifacts/simpleinit/SimpleInit.efi').read_bytes()
+          Path('artifacts/simpleinit/app.bin').write_bytes(
+              struct.pack('<16sIIQ32s', b'SUNUEFI-APPv1\\0', 1, 64, len(raw),
+                          hashlib.sha256(raw).digest()) + raw)
+          PY
+          python3 tools/product_payload_digest.py --app artifacts/simpleinit/SimpleInit.efi --output /tmp/simpleinit-digest.h
+          SH
+
+          # Verify the envelope against the v0.1.0 payload and record the result.
+          python3 - <<'PY'
+          # see the Verify APPv1/ABI workflow step
+          PY
           '''
           Path('delivery/commands.txt').write_text(commands)
           info = {
@@ -182,6 +200,8 @@ jobs:
               'source_branch': 'miro',
               'source_commit': Path('source-commit.txt').read_text().strip(),
               'workflow_repository': 'https://github.com/wwgpi/SunUEFI-miro',
+              'workflow_commit': os.environ.get('GITHUB_SHA'),
+              'workflow_run': f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ.get('GITHUB_REPOSITORY', 'wwgpi/SunUEFI-miro')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}",
               'build_platform': 'GitHub Actions ubuntu-26.04-arm',
               'builder_container': 'sunuefi-builder (containers/Dockerfile, pinned Debian base)',
               'builder_image_id': Path('builder-image-id.txt').read_text().strip(),
