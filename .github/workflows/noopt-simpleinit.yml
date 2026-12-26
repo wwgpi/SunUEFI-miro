@@ -94,8 +94,8 @@ jobs:
 
           cp artifacts/simpleinit/SimpleInit.efi artifacts/simpleinit/app.bin \
              artifacts/simpleinit/build-ok.json artifacts/simpleinit/source-manifest.json \
-             artifacts/simpleinit/simpleinit-build-report.txt \
              artifacts/simpleinit/product-pump-hooks.json delivery/
+          cp build/simpleinit-edk2/simpleinit-build-report.txt delivery/
           SH
 
       - name: Check repository packaging log and source revision
