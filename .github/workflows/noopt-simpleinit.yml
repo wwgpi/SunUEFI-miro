@@ -46,7 +46,7 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p delivery
-          docker run --rm -v "$PWD:/workspace" -w /workspace \
+          docker run --rm -i -v "$PWD:/workspace" -w /workspace \
             -e SUNUEFI_TOOLCHAIN_ROOT=/usr \
             sunuefi-builder bash -eus <<'SH'
           set -o pipefail
@@ -97,7 +97,6 @@ jobs:
           set -euxo pipefail
           test -s delivery/app.bin
           test -s delivery/SimpleInit.efi
-          cmp delivery/app.bin delivery/app-payload.bin 2>/dev/null || true
           test "$(cat source-commit.txt)" = "$SOURCE_COMMIT"
 
       - name: Fetch the v0.1.0 reference payloads for ABI comparison
