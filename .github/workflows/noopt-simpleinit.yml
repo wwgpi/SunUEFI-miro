@@ -2,6 +2,10 @@ name: Build NOOPT SimpleInit app.bin
 
 on:
   workflow_dispatch:
+  push:
+    branches: [noopt-simpleinit-build]
+    paths:
+      - .github/workflows/noopt-simpleinit.yml
 
 permissions:
   contents: read
@@ -154,25 +158,25 @@ jobs:
           assert build_ok['application_bytes'] == new['app_bytes']
 
           commands = '''\
-# Cloud build commands (GitHub Actions ubuntu-26.04-arm), source commit 69ac860edb851b67d38830aade7b46bc3624cd10
-python3 tools/build_container.py
-
-docker run --rm -v "$PWD:/workspace" -w /workspace \\
-  -e SUNUEFI_TOOLCHAIN_ROOT=/usr sunuefi-builder bash -eus -c '
-    git config --global --add safe.directory /workspace
-    git config --global --add safe.directory "/workspace/*"
-    ./build.sh sources --group firmware
-    python3 -m venv .venv
-    .venv/bin/pip install --disable-pip-version-check -r requirements-build.txt
-    . .venv/bin/activate
-    python3 tools/prepare_product_pump.py apply --manifest build/simpleinit-edk2/product-pump-hooks.json
-    bash tools/build_simpleinit.sh
-    python3 tools/simpleinit_build_identity.py verify --build-dir build/simpleinit-edk2 --output-dir artifacts/simpleinit
-    python3 tools/dev/package_uefi_app.py
-    cp artifacts/simpleinit/app-payload.bin artifacts/simpleinit/app.bin
-    python3 tools/product_payload_digest.py --app artifacts/simpleinit/SimpleInit.efi --output /tmp/simpleinit-digest.h
-  '
-'''
+          # Cloud build commands (GitHub Actions ubuntu-26.04-arm), source commit 69ac860edb851b67d38830aade7b46bc3624cd10
+          python3 tools/build_container.py
+          
+          docker run --rm -v "$PWD:/workspace" -w /workspace \\
+            -e SUNUEFI_TOOLCHAIN_ROOT=/usr sunuefi-builder bash -eus -c '
+              git config --global --add safe.directory /workspace
+              git config --global --add safe.directory "/workspace/*"
+              ./build.sh sources --group firmware
+              python3 -m venv .venv
+              .venv/bin/pip install --disable-pip-version-check -r requirements-build.txt
+              . .venv/bin/activate
+              python3 tools/prepare_product_pump.py apply --manifest build/simpleinit-edk2/product-pump-hooks.json
+              bash tools/build_simpleinit.sh
+              python3 tools/simpleinit_build_identity.py verify --build-dir build/simpleinit-edk2 --output-dir artifacts/simpleinit
+              python3 tools/dev/package_uefi_app.py
+              cp artifacts/simpleinit/app-payload.bin artifacts/simpleinit/app.bin
+              python3 tools/product_payload_digest.py --app artifacts/simpleinit/SimpleInit.efi --output /tmp/simpleinit-digest.h
+            '
+          '''
           Path('delivery/commands.txt').write_text(commands)
           info = {
               'source_repository': 'https://github.com/PhorusYu/SunUEFI-miro.git',
