@@ -37,6 +37,22 @@ def function(text,name):
 
 
 class ProductPumpTests(unittest.TestCase):
+    def test_product_optimization_is_independent_of_gui_pump(self):
+        with patch.dict(os.environ):
+            os.environ.pop('SUNUEFI_SIMPLEINIT_TARGET', None)
+            self.assertEqual(identity.product_target(), 'RELEASE')
+            os.environ['SUNUEFI_SIMPLEINIT_TARGET'] = 'NOOPT'
+            self.assertEqual(identity.product_target(), 'NOOPT')
+            os.environ['SUNUEFI_SIMPLEINIT_TARGET'] = 'unknown'
+            with self.assertRaises(ValueError):
+                identity.product_target()
+        identity.check_optimization('CC_FLAGS = -Os -flto -Oz', 'RELEASE')
+        identity.check_optimization('CC_FLAGS = -Os -g -O0', 'NOOPT')
+        for target, flags in [('RELEASE', '-Oz -O0'), ('NOOPT', '-O0 -Oz'),
+                              ('NOOPT', '-flto -O0'), ('NOOPT', '')]:
+            with self.subTest(target=target, flags=flags), self.assertRaises(ValueError):
+                identity.check_optimization('CC_FLAGS = '+flags, target)
+
     def test_canonical_sources_are_installed_in_actual_build_checkout(self):
         if PREPARED==ROOT:self.skipTest(WORKSPACE_ABSENT)
         manifest=prepare.prepare(PREPARED,apply=False)

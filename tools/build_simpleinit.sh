@@ -14,7 +14,11 @@ while (($#)); do
       sun_prepare_args+=(--product-gui-pump)
       sun_build="$sun_root/build/simpleinit-product-edk2"
       sun_output="$sun_root/artifacts/simpleinit/product"
-      sun_target=RELEASE
+      sun_target="${SUNUEFI_SIMPLEINIT_TARGET-RELEASE}"
+      case "$sun_target" in
+        RELEASE|NOOPT) ;;
+        *) echo 'SUNUEFI_SIMPLEINIT_TARGET must be RELEASE or NOOPT' >&2; exit 2;;
+      esac
       shift;;
     --output-dir)
       [[ $# -ge 2 ]] || { echo '--output-dir requires a directory' >&2; exit 2; }

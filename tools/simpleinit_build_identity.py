@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
@@ -33,6 +34,22 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def product_target():
+    target = os.environ.get('SUNUEFI_SIMPLEINIT_TARGET', 'RELEASE')
+    if target not in ('RELEASE', 'NOOPT'):
+        raise ValueError('unexpected SimpleInit product target')
+    return target
+
+
+def check_optimization(text, target):
+    flags = re.search(r'^CC_FLAGS\s*=\s*(.*)$', text, re.MULTILINE)
+    options = re.findall(r'(?:^|\s)(-O(?:[0-3sgz]|fast)?)(?=\s|$)', flags[1]) if flags else []
+    if not options or (options[-1] == '-O0') != (target == 'NOOPT'):
+        raise ValueError(f'actual SimpleInit optimization does not match {target}')
+    if target == 'NOOPT' and re.search(r'(?:^|\s)-flto(?:=\S+)?(?=\s|$)', flags[1]):
+        raise ValueError('unexpected LTO in NOOPT build')
+
+
 def inspect(build, output, product):
     from firmware_workspace import active_root
     root=active_root(ROOT) if product else ROOT
@@ -57,16 +74,15 @@ def inspect(build, output, product):
     report=build/'simpleinit-build-report.txt'
     # EDK2 wraps long library paths before a slash in its text report.
     report_text=report.read_text().replace('\n/', '/')
-    target='RELEASE' if product else 'NOOPT'
+    target=product_target() if product else 'NOOPT'
     base=build/f'Build/SimpleInit/{target}_CLANGDWARF/AARCH64'
     gui=base/'src/gui/SimpleInitGUI/GNUmakefile'
     main=base/'src/main/SimpleInitMain/GNUmakefile'
     gui_text=gui.read_text();main_text=main.read_text()
     if product:
-        flags=re.search(r'^CC_FLAGS\s*=\s*(.*)$',gui_text,re.MULTILINE)
-        optimizations=re.findall(r'(?:^|\s)(-O(?:[0-3sgz]|fast))(?=\s|$)',flags[1]) if flags else []
-        if not optimizations or optimizations[-1]=='-O0':
-            raise ValueError('actual product GUI build has no effective optimization')
+        check_optimization(gui_text, target)
+        if target == 'NOOPT':
+            check_optimization(main_text, target)
     real='MdePkg/Library/PianoProductPumpLib/PianoProductPumpLib.inf'
     null='MdePkg/Library/PianoProductPumpLibNull/PianoProductPumpLibNull.inf'
     link_real='/MdePkg/Library/PianoProductPumpLib/PianoProductPumpLib/OUTPUT/PianoProductPumpLib.lib'

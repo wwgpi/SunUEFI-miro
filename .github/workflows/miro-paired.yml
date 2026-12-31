@@ -1,0 +1,53 @@
+name: Miro paired UEFI
+on:
+  push:
+    branches: ['diag/miro-simpleinit-paired-20261231']
+permissions:
+  contents: read
+jobs:
+  firmware:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [RELEASE, NOOPT]
+    env:
+      SUNUEFI_SIMPLEINIT_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Prepare pinned builder and firmware sources
+        run: |
+          set -euo pipefail
+          mkdir -p delivery
+          git rev-parse HEAD > delivery/commit.txt
+          git ls-tree HEAD upstream/simple-init upstream/Mu-Silicium > delivery/submodules.txt
+          ./build.sh sources --group firmware
+          python3 tools/build_container.py
+          docker image inspect sunuefi-builder --format '{{.Id}}' > delivery/container-id.txt
+      - name: Rebuild menu, bound core and boot image together
+        run: |
+          set -euo pipefail
+          docker run --rm -i -v "$PWD:/workspace" -w /workspace \
+            -e SUNUEFI_TOOLCHAIN_ROOT=/usr -e SUNUEFI_SIMPLEINIT_TARGET \
+            sunuefi-builder bash -eu -o pipefail <<'BUILD'
+          git config --global --add safe.directory /workspace
+          git config --global --add safe.directory '/workspace/*'
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check -r requirements-build.txt
+          . .venv/bin/activate
+          clang --version > delivery/clang.txt
+          dpkg-query -W | sha256sum > delivery/packages.sha256
+          ./build.sh uefi --target miro
+          python3 tools/build/collect_miro_pair.py
+          BUILD
+      - name: Export verified image with matching symbols and reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: miro-uefi-${{ matrix.target }}
+          path: delivery/
+          if-no-files-found: error
+          retention-days: 14
