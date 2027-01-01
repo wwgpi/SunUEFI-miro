@@ -136,7 +136,7 @@ class ReleasePackageTests(unittest.TestCase):
     def test_miro_bootstrap_checks_entry_root_and_actual_module_bytes(self):
         kernel, meta, rows = self.miro_bootstrap()
         def check(entries):
-            pr.check_miro_bootstrap(self.kernel, kernel, meta, self.root, entries)
+            pr.check_miro_bootstrap(self.kernel, kernel, meta, self.root, entries, esp_only=True)
         check(rows)
         for row in rows:
             with self.subTest(missing=row['name']), self.assertRaises(ValueError):
@@ -153,6 +153,42 @@ class ReleasePackageTests(unittest.TestCase):
         (self.root / kernel['modules'][0]['path']).write_bytes(b'other kernel')
         with self.assertRaisesRegex(ValueError, 'Rootfs module differs'):
             check(rows)
+
+    def test_miro_disk_root_must_match_switch_root_checks(self):
+        kernel, meta, rows = self.miro_bootstrap()
+
+        def check():
+            pr.check_miro_bootstrap(self.kernel, kernel, meta, self.root, rows)
+
+        init = self.root / 'usr/lib/systemd/systemd'
+        init.parent.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'systemd'):
+            check()
+        init.touch()
+        init.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, 'systemd'):
+            check()
+        init.write_bytes(b'#!/bin/sh\n')
+        init.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'systemd'):
+            check()
+        init.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, '/usr/lib/modules'):
+            check()
+        # Extracting the camera module separately creates this directory even
+        # if the entire kernel is under a different, unmerged /lib tree.
+        extra = self.root / 'usr/lib/modules' / kernel['kernel_release'] / 'updates'
+        extra.mkdir(parents=True)
+        (extra / 'v4l2loopback.ko').touch()
+        with self.assertRaisesRegex(ValueError, '/usr/lib/modules'):
+            check()
+        shutil.copytree(self.root / 'lib', self.root / 'usr/lib', dirs_exist_ok=True)
+        shutil.rmtree(self.root / 'lib')
+        (self.root / 'lib').symlink_to('usr/lib')
+        check()
+        (self.root / 'etc/initrd-release').symlink_to('os-release')
+        with self.assertRaisesRegex(ValueError, 'initrd'):
+            check()
 
     @patch.dict(os.environ, SUNUEFI_TARGET='miro')
     @unittest.skipUnless(all(shutil.which(t) for t in ('dtc', 'mkfs.vfat', 'mcopy')), 'DT and FAT tools required')
@@ -190,6 +226,11 @@ class ReleasePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'kernel-install'):
             pr.package(self.args)
         shutil.copyfile(self.args.dtb, installed)
+        self.args.esp_only = False
+        with self.assertRaisesRegex(ValueError, 'systemd'):
+            pr.package(self.args)
+        self.assertFalse(self.args.output.exists())
+        self.args.esp_only = True
         result = pr.package(self.args)
         self.assertEqual(result['board_target'], 'miro')
         self.assertEqual(set(result['files']), {'MiroUEFI-product.img', 'esp.img'})

@@ -679,7 +679,7 @@ def check_miro_inputs(args, kernel, manifest, dtb, release, root):
             'Root filesystem has no matching miro kernel-install device tree')
 
 
-def check_miro_bootstrap(kernel, manifest, initrd_meta, root, entries):
+def check_miro_bootstrap(kernel, manifest, initrd_meta, root, entries, *, esp_only=False):
     from build_piano_disk_bootstrap import module_closure, module_name
 
     release = manifest['kernel_release']
@@ -701,8 +701,20 @@ def check_miro_bootstrap(kernel, manifest, initrd_meta, root, entries):
     expected = {row['path']: row['sha256'] for row in modules}
     require(len(expected) == len(modules), 'Duplicate kernel module path')
     directory = guest_resolve(root, '/lib/modules/' + release)
+    usr_modules = guest_resolve(root, '/usr/lib/modules/' + release)
     if not directory.is_dir():
-        directory = guest_resolve(root, '/usr/lib/modules/' + release)
+        directory = usr_modules
+    if not esp_only:
+        # disk-bootstrap checks these paths on the mounted root before switch_root.
+        # An ESP-only check can use extracted kernel packages without a full OS.
+        init_path = guest_resolve(root, '/usr/lib/systemd/systemd')
+        init_stat = init_path.stat() if init_path.is_file() else None
+        require(init_stat and init_stat.st_size and init_stat.st_mode & 0o111,
+                'The miro root filesystem needs an executable /usr/lib/systemd/systemd')
+        require(not guest_resolve(root, '/etc/initrd-release').is_file(),
+                'Cannot package an initrd as the miro disk root')
+        require(usr_modules.is_dir() and directory == usr_modules,
+                'The miro root must expose the selected modules under /usr/lib/modules/' + release)
     for path, digest in expected.items():
         require(path.startswith(prefix) and '..' not in PurePosixPath(path).parts,
                 'Module does not belong to the selected kernel')
@@ -803,8 +815,9 @@ def package(args):
         ram = stream.read(128 * MIB + 1)
     require(len(ram) <= 128 * MIB, 'Initramfs exceeds the bounded bootstrap budget')
     entries = inspect_newc(ram)
+    esp_only = getattr(args, 'esp_only', False)
     if target == 'miro':
-        check_miro_bootstrap(kernel, metas[1], metas[3], root, entries)
+        check_miro_bootstrap(kernel, metas[1], metas[3], root, entries, esp_only=esp_only)
     embedded = {r['name']: r['data'] for r in entries}
     require('init' in embedded or 'pianoinit' in embedded, 'Initramfs has no init')
     if 'etc/piano/kernel-release' in embedded:
@@ -827,7 +840,6 @@ def package(args):
         require(source.is_file() and not source.is_symlink(), 'Expected regular EFI application: ' + str(source))
         info = image_info(source, kernel=False, simpleinit_limit=False)
         efi_sources[name] = {'source': str(source), 'bytes': info['bytes'], 'sha256': info['sha256']}
-    esp_only = getattr(args, 'esp_only', False)
     build_root = bool(args.root_size_mib) and not esp_only
     build_archive = not esp_only and (not args.root_size_mib or args.root_archive)
     tools = ['mkfs.vfat', 'mcopy']
