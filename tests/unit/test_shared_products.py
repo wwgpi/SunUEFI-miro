@@ -99,6 +99,8 @@ class SharedProductsTests(unittest.TestCase):
         (self.root / 'tools').mkdir()
         (self.root / 'config/release.json').write_bytes((ROOT / 'config/release.json').read_bytes())
         helpers = ('tools/compose_piano_dtb.py', 'tools/prepare_boot_files.py',
+                   'tools/package/miro_dtb.py', 'tools/build_miro_ram_boot.py',
+                   'tools/plan_piano_dram.py', 'tools/piano_vendor_inputs.py', 'vendor/miro/dtb/miro.dtb',
                    'tools/package/85-piano-boot-space.install', 'tools/package/boot.py',
                    'tools/package/95-piano-boot-history.install',
                    'tools/package/kernel.py', 'tools/package/v4l2loopback.py',
@@ -111,8 +113,11 @@ class SharedProductsTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('original\n')
         self.git('add', '.')
-        with patch.object(shared, 'environment_identity', return_value={'container_image': 'sha256:a'}):
+        with patch.dict(os.environ, SUNUEFI_TARGET='miro'), \
+                patch.object(shared, 'environment_identity', return_value={'container_image': 'sha256:a'}):
             _, original = shared.identity('kernel', self.root)
+            with patch.dict(os.environ, SUNUEFI_TARGET='piano'):
+                self.assertNotEqual(shared.identity('kernel', self.root)[1], original)
             for name in not_inputs:
                 (self.root / name).write_text('edited\n')
                 self.assertEqual(shared.identity('kernel', self.root)[1], original)
@@ -172,6 +177,36 @@ class SharedProductsTests(unittest.TestCase):
                 toolchain.assert_not_called()
                 command.assert_not_called()
             self.assertEqual(marker.read_bytes(),before)
+
+    def test_kernel_restore_checks_the_complete_native_build_input_set(self):
+        import build_piano_full_kernel as kernel
+        config = self.root / 'config/release.json'
+        config.parent.mkdir()
+        config.write_bytes((ROOT / 'config/release.json').read_bytes())
+        policy = kernel.kernel_policy_identity(self.root)
+        artifact = self.root / 'artifacts/kernels/release'
+        artifact.mkdir(parents=True)
+        source = self.root / 'build/release/source-manifest.json'
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps({'actual_commit':'a'*40}))
+        piano = kernel.build_input_hashes(ROOT, 'piano')
+        miro = kernel.build_input_hashes(ROOT, 'miro')
+        self.assertEqual(miro.keys() - piano.keys(), set(kernel.MIRO_DTB_INPUTS))
+        for name in piano:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / name).read_bytes())
+        self.assertEqual(kernel.build_input_hashes(self.root, 'piano'), piano)
+        del piano['tools/build_piano_full_kernel.py']
+        record = {'source_commit':'a'*40, 'board_target':'piano', 'inputs':piano,
+                  'kernel_policy':policy['policy'], 'kernel_policy_sha256':policy['sha256']}
+        (artifact / 'manifest.json').write_text(json.dumps(record))
+        with patch.object(kernel, 'toolchain') as toolchain:
+            with patch.dict(os.environ, SUNUEFI_TARGET='miro'), self.assertRaisesRegex(ValueError, 'board'):
+                shared.check_kernel_hot_inputs(self.root)
+            with patch.dict(os.environ, SUNUEFI_TARGET='piano'), self.assertRaisesRegex(ValueError, 'inputs differ'):
+                shared.check_kernel_hot_inputs(self.root)
+            toolchain.assert_not_called()
 
     def test_failed_build_never_publishes_a_cache_receipt(self):
         with patch.object(shared, 'identity', return_value=({'kind': 'firmware'}, 'key')), \

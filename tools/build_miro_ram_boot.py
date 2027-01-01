@@ -2,7 +2,6 @@
 """Build an interactive RAM-boot Android v2 image for Redmi K80 Pro (miro)."""
 
 import argparse
-import re
 import shutil
 import struct
 import subprocess
@@ -89,29 +88,23 @@ done
 """
 
 
-def find_phandle(dts_text: str, node_pattern: str) -> str:
-    m = re.search(node_pattern + r".*?phandle\s*=\s*<(0x[0-9a-fA-F]+)>", dts_text, re.S)
-    if not m:
-        raise RuntimeError(f"phandle not found for {node_pattern}")
-    return m.group(1)
-
-
 def build_miro_dtb(src_dtb: Path, out_dtb: Path, work_dir: Path) -> None:
-    dts_file = work_dir / "miro-ram.dts"
-    subprocess.run(["dtc", "-I", "dtb", "-O", "dts", "-o", str(dts_file), str(src_dtb)], check=True)
-    dts_text = dts_file.read_text()
-    tlmm_ph = find_phandle(dts_text, r"pinctrl@f100000\s*\{")
-    l2g_ph = find_phandle(dts_text, r'regulator-name\s*=\s*"vreg_l2g_1p8";')
-    l13b_ph = find_phandle(dts_text, r'regulator-name\s*=\s*"vreg_l13b_3p0";')
-    l12b_ph = find_phandle(dts_text, r'regulator-name\s*=\s*"vreg_l12b_1p8";')
-    pm8550_gpio_ph = find_phandle(dts_text, r'compatible\s*=\s*"qcom,pm8550-gpio"')
-    aoss_qmp_ph = find_phandle(dts_text, r"power-management@c300000\s*\{")
+    from package.miro_dtb import prepare_base, validate_board
 
-    # Retain the installed UEFI memory-fixup compatible while identifying miro first.
+    base, handles = prepare_base(src_dtb.read_bytes())
+    dts_file = work_dir / "miro-ram.dts"
+    subprocess.run(["dtc", "-I", "dtb", "-O", "dts", "-o", str(dts_file), "-"], input=base, check=True)
+    dts_text = dts_file.read_text()
+    tlmm_ph, pm8550_gpio_ph, aoss_qmp_ph = handles['tlmm'], handles['pm8550'], handles['qmp']
+    l2g_ph, l13b_ph, l12b_ph = handles['l2g'], handles['l13b'], handles['l12b']
+
+    # The installed firmware also recognizes the SoC's stock qcom,sun ID.
+    # Advertising the tablet itself would enable its power-off charger path.
     overlay = f"""
 / {{
 	model = "Xiaomi Redmi K80 Pro";
-	compatible = "xiaomi,miro", "xiaomi,piano", "qcom,sm8750";
+	compatible = "xiaomi,miro", "qcom,sm8750", "qcom,sun";
+	chassis-type = "handset";
 	display_panel_vddd: regulator-vddd {{
 		compatible = "regulator-fixed";
 		regulator-name = "display_panel_vddd";
@@ -135,6 +128,10 @@ def build_miro_dtb(src_dtb: Path, out_dtb: Path, work_dir: Path) -> None:
 			height = <3200>;
 			stride = <5760>;
 			format = "a8r8g8b8";
+			/* Keep the panel rails in use while simpledrm owns the display. */
+			vddio-supply = <{l2g_ph}>;
+			vdd-supply = <0x7fff>;
+			vci-supply = <{l13b_ph}>;
 			status = "okay";
 		}};
 	}};
@@ -177,8 +174,17 @@ def build_miro_dtb(src_dtb: Path, out_dtb: Path, work_dir: Path) -> None:
 		ranges;
 
 		gunyah-hyp-extra@80e40000 {{ reg = <0x00 0x80e40000 0x00 0x003c0000>; no-map; }};
+		dump-display@81cf4000 {{ reg = <0 0x81cf4000 0 0x800>; no-map; }};
+		reserved@9b09c000 {{ reg = <0 0x9b09c000 0 0x4000>; no-map; }};
+		reserved@9eb80000 {{ reg = <0 0x9eb80000 0 0x80000>; no-map; }};
 		adspslpi@9ee00000 {{ reg = <0x00 0x9ee00000 0x00 0x04580000>; no-map; }};
-		display_demura@a3500000 {{ reg = <0x00 0xa3500000 0x00 0x04100000>; no-map; }};
+		xbl-ramdump@b8000000 {{ reg = <0 0xb8000000 0 0x200000>; no-map; }};
+		ramoops@a3500000 {{
+			compatible = "ramoops";
+			reg = <0 0xa3500000 0 0x400000>;
+			console-size = <0x200000>;
+			pmsg-size = <0x200000>;
+		}};
 		shm@fc000000 {{ reg = <0x00 0xfc000000 0x00 0x00400000>; no-map; }};
 		uefi_fb@fc800000 {{ reg = <0x00 0xfc800000 0x00 0x02000000>; no-map; }};
 		uefi_fb_extra@fe800000 {{ reg = <0x00 0xfe800000 0x00 0x00b00000>; no-map; }};
@@ -256,7 +262,7 @@ def build_miro_dtb(src_dtb: Path, out_dtb: Path, work_dir: Path) -> None:
 
 		usb@a600000 {{
 			/delete-property/ usb-role-switch;
-			phys = <0xab>;
+			phys = <{handles['usb2']}>;
 			phy-names = "usb2-phy";
 			dr_mode = "peripheral";
 			maximum-speed = "high-speed";
@@ -269,7 +275,9 @@ def build_miro_dtb(src_dtb: Path, out_dtb: Path, work_dir: Path) -> None:
 		}};
 
 		display-subsystem@ae00000 {{
-			status = "okay";
+			/* Keep the firmware framebuffer until the driver can select
+			 * the distinct O11U 0a and 0b initialization sequences. */
+			status = "disabled";
 			display-controller@ae01000 {{
 				pinctrl-names = "default";
 				pinctrl-0 = <0x7ffe>;
@@ -390,7 +398,7 @@ def build_miro_dtb(src_dtb: Path, out_dtb: Path, work_dir: Path) -> None:
 							#size-cells = <0>;
 							dai@28 {{
 								reg = <0x28>;
-								clocks = <PH_Q6PRMCC 37 1>;
+								clocks = <{handles['prm']} 37 1>;
 								clock-names = "bclk";
 							}};
 						}};
@@ -450,43 +458,23 @@ def build_miro_dtb(src_dtb: Path, out_dtb: Path, work_dir: Path) -> None:
 				dai-tdm-slot-rx-mask = <1 1>;
 			}};
 			cpu {{
-				sound-dai = <PH_Q6APM_BEDAIS 0x28>;
+				sound-dai = <{handles['bedais']} 0x28>;
 				dai-tdm-slot-num = <2>;
 				dai-tdm-slot-width = <32>;
 				dai-tdm-slot-tx-mask = <1 1>;
 				dai-tdm-slot-rx-mask = <1 1>;
 			}};
 			platform {{
-				sound-dai = <PH_Q6APM>;
+				sound-dai = <{handles['apm']}>;
 			}};
 		}};
 	}};
 }};
 """
-    def phandle_for(dts: str, suffix: str) -> int:
-        """在反编译出的 dts 里按节点路径后缀查 phandle。"""
-        stack = []
-        for line in dts.splitlines():
-            stripped = line.strip()
-            m = re.match(r'([\w,.\-@]+)\s*\{', stripped)
-            if m and '{' in stripped:
-                stack.append(m.group(1))
-            pm = re.search(r'phandle\s*=\s*<0x([0-9a-f]+)>', stripped)
-            if pm and '/'.join(stack[-len(suffix.split('/')):]) == suffix:
-                return int(pm.group(1), 16)
-            for _ in range(stripped.count('}')):
-                if stack:
-                    stack.pop()
-        raise SystemExit(f'找不到节点 {suffix} 的 phandle')
-
-    overlay = overlay.replace('PH_Q6APM_BEDAIS',
-                              hex(phandle_for(dts_text, 'gpr/service@1/bedais')))
-    overlay = overlay.replace('PH_Q6APM', hex(phandle_for(dts_text, 'gpr/service@1')))
-    overlay = overlay.replace('PH_Q6PRMCC',
-                              hex(phandle_for(dts_text, 'gpr/service@2/clock-controller')))
-
     dts_file.write_text(dts_text + overlay)
-    subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(out_dtb), str(dts_file)], check=True)
+    data = subprocess.check_output(["dtc", "-I", "dts", "-O", "dtb", str(dts_file)])
+    validate_board(data)
+    out_dtb.write_bytes(data)
 
 
 def build_initramfs(busybox: Path, out_cpio: Path, work_dir: Path, fw_dir: Path | None = None) -> None:

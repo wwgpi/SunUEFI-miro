@@ -40,7 +40,12 @@ def boot_package_workspace(build):
         shutil.rmtree(work)
 
 
-def prepare_dtb(manifest, build):
+def prepare_dtb(manifest, build, kernel=None):
+    from package.miro_dtb import checked_board, target_name
+    if target_name() == 'miro':
+        return checked_board(Path(kernel), manifest)
+    if manifest.get('board_target', 'piano') != 'piano':
+        raise ValueError('Refusing to install a tablet device tree on a phone kernel')
     from package_release import (apply_cpu_model_overlay, normalize_mainline_bindings,
                                  prepare_dtb_includes, select_panel_vendor)
     policy = json.loads((ROOT / 'config/release.json').read_text())['kernel']
@@ -61,7 +66,7 @@ def add_packages(plan, output, manifest, digest, *, image_modules=()):
     """Build the device tree, boot configuration and kernel metapackages."""
     release = plan['kernel_release']
     name = dtb_package_name(release)
-    dtb = prepare_dtb(manifest, Path(plan['build']))
+    dtb = prepare_dtb(manifest, Path(plan['build']), plan.get('kernel'))
     version = plan['version']
     abi_version = plan['abi_version']
     revision = plan['revision']
@@ -210,7 +215,7 @@ def add_packages(plan, output, manifest, digest, *, image_modules=()):
                        'usr/lib/modules/' + release + '/dtb')
         (tree / destination / 'piano').mkdir(parents=True)
         (tree / destination / 'piano/board.dtb').write_bytes(dtb)
-        trees = [(name, tree, 'Matched Piano device tree', '')]
+        trees = [(name, tree, 'Matched SunUEFI device tree', '')]
         config = work / 'boot'
         for relative, text in install.items():
             path = config / relative

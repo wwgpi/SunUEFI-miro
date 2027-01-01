@@ -1,0 +1,99 @@
+name: Miro Linux handoff
+
+on:
+  push:
+    branches: ['diag/miro-linux-handoff-20261231']
+    paths:
+      - '.github/workflows/miro-linux.yml'
+      - 'config/**'
+      - 'patches/linux/**'
+      - 'linux/configs/**'
+      - 'tools/build_piano_full_kernel.py'
+      - 'tools/build_miro_ram_boot.py'
+      - 'tools/build/kernel.py'
+      - 'tools/prepare_release_kernel.py'
+      - 'tools/package/miro_dtb.py'
+      - 'tools/package/kernel.py'
+      - 'tools/package/boot.py'
+      - 'vendor/miro/dtb/**'
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 180
+    env:
+      SUNUEFI_TARGET: miro
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Prepare the pinned builder
+        run: |
+          set -euo pipefail
+          mkdir -p delivery build/ccache
+          git rev-parse HEAD > delivery/commit.txt
+          python3 tools/build_container.py
+          df -h .
+      - name: Build Linux, its modules and the phone device tree
+        run: |
+          set -euo pipefail
+          docker run --rm -i -v "$PWD:/workspace" -w /workspace \
+            -e SUNUEFI_TARGET -e SUNUEFI_TOOLCHAIN_ROOT=/usr \
+            -e CCACHE_DIR=/workspace/build/ccache -e CCACHE_MAXSIZE=2G \
+            sunuefi-builder bash -eu -o pipefail <<'BUILD'
+          git config --global --add safe.directory /workspace
+          git config --global --add safe.directory '/workspace/*'
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check -r requirements-build.txt
+          . .venv/bin/activate
+          export PYTHONPATH=/workspace/tools:/workspace/tests/unit
+          python3 -B -m unittest test_piano_full_kernel.KernelPolicyCacheTests test_shared_products
+          ./build.sh linux --jobs "$(nproc)"
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from package.kernel import inspect_for_target
+          from build_piano_disk_bootstrap import module_closure
+          base = Path('artifacts/kernels/release')
+          record, digest = inspect_for_target(base)
+          ordered, _ = module_closure(base / 'modules/lib/modules' / record['kernel_release'])
+          print(record['kernel_release'], record['dtb'], digest, ordered)
+          PY
+          tar --zstd -cf delivery/kernel.tar.zst -C artifacts/kernels/release Image board.dtb config manifest.json modules
+          cp artifacts/kernels/release/{manifest.json,board.dtb,config} delivery/
+          cp build/release/source-manifest.json delivery/
+          (cd delivery && sha256sum * > SHA256SUMS)
+          BUILD
+      - name: Keep verified kernel inputs independently of distribution packaging
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: miro-linux-arm64
+          path: delivery/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+      - name: Build Debian packages from this exact kernel
+        run: |
+          set -euo pipefail
+          ./build.sh sources --group kernel
+          docker run --rm -i -v "$PWD:/workspace" -w /workspace \
+            -e SUNUEFI_TARGET -e SUNUEFI_TOOLCHAIN_ROOT=/usr \
+            -e CCACHE_DIR=/workspace/build/ccache -e CCACHE_MAXSIZE=2G \
+            sunuefi-builder bash -eu -o pipefail <<'BUILD'
+          git config --global --add safe.directory /workspace
+          git config --global --add safe.directory '/workspace/*'
+          . .venv/bin/activate
+          ./build.sh linux-package --format debian --output artifacts/packages/kernel/debian
+          BUILD
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: miro-linux-debian
+          path: |
+            artifacts/packages/kernel/debian/*.deb
+            artifacts/packages/kernel/debian/manifest.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

@@ -16,10 +16,11 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from build_piano_full_kernel import (kernel_build_environment, kernel_release_matches,
+from build_piano_full_kernel import (board_matches, kernel_build_environment, kernel_release_matches,
                                      release_kernel_policy, toolchain)
 from package import download
 from package.archive import debian_identity, pacman_identity
+from package.miro_dtb import target_name
 from stage_piano_kernel_modules import inspect
 
 DEBIAN_REVISION = 2
@@ -68,8 +69,18 @@ def debian_image_dependencies(kernel_version, release, abi_epoch):
             f'piano-boot-config (>= {boot_version}-{DEBIAN_REVISION})')
 
 
-def package_plan(kernel, build, output, package_format, jobs):
+def inspect_for_target(kernel):
+    # The kernel and its cached native packages can agree with each other
+    # while both belong to a different device than the requested rootfs.
     manifest, identity = inspect(kernel)
+    target = target_name()
+    if not board_matches(manifest, Path(kernel), target):
+        raise ValueError('Native kernel or device tree does not match SUNUEFI_TARGET=' + target)
+    return manifest, identity
+
+
+def package_plan(kernel, build, output, package_format, jobs):
+    manifest, identity = inspect_for_target(kernel)
     source = Path(manifest['compiler_worktree']).resolve()
     build, output = build.resolve(), output.resolve()
     if not build.is_relative_to(ROOT / 'build/kernels') or not output.is_relative_to(ROOT / 'artifacts/packages'):
@@ -227,14 +238,10 @@ def download_pacman(root, work, packages, guest):
 
 def install(root, package_format, kernel, *, published=False):
     """Install into a disposable product root using its native package manager."""
-    import tempfile
-    from build_release_rootfs import build_devices, build_resolver
-    from build_chroot import guest_command
-    from build_nyarch_apps import guest_environment
     root = Path(root).resolve()
     if not root.is_relative_to(ROOT / 'build/distros'):
         raise ValueError('Install only into a generated product root')
-    manifest, kernel_manifest_sha = inspect(kernel)
+    manifest, kernel_manifest_sha = inspect_for_target(kernel)
     directory = ROOT / 'artifacts/packages/kernel' / package_format
     record = json.loads((directory / 'manifest.json').read_text())
     if (record.get('format') != package_format or not record.get('packages') or
@@ -242,6 +249,10 @@ def install(root, package_format, kernel, *, published=False):
             record.get('kernel_release') != manifest['kernel_release'] or
             record.get('manifest_sha256') != kernel_manifest_sha):
         raise ValueError('Native kernel packages do not match the shared kernel')
+    import tempfile
+    from build_release_rootfs import build_devices, build_resolver
+    from build_chroot import guest_command
+    from build_nyarch_apps import guest_environment
     (root / 'var/tmp').mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='kernel-packages-', dir=root / 'var/tmp') as folder:
         work = Path(folder)

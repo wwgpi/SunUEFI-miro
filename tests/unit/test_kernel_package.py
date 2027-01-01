@@ -69,6 +69,23 @@ class KernelPackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'precedes the sealed ABI epoch'):
             kernel.package_versions('7.3.3', '7.3.3-piano-b2-g13eff9d06e11', 'pacman', 1)
 
+    def test_native_plan_and_install_reject_other_board_before_staging(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(kernel, 'ROOT', Path(folder)):
+            root = kernel.ROOT / 'build/distros/test'
+            artifacts = kernel.ROOT / 'artifacts/kernels/release'
+            artifacts.mkdir(parents=True)
+            manifest = {'board_target': 'piano', 'kernel_release': '7.3-piano-b1'}
+            with patch.object(kernel, 'inspect', return_value=(manifest, 'identity')), \
+                    patch.dict(os.environ, SUNUEFI_TARGET='miro'):
+                for fmt in ('debian', 'pacman'):
+                    with self.subTest(fmt=fmt), self.assertRaisesRegex(ValueError, 'SUNUEFI_TARGET=miro'):
+                        kernel.package_plan(artifacts, kernel.ROOT, kernel.ROOT, fmt, 1)
+                    with self.subTest(fmt=fmt), self.assertRaisesRegex(ValueError, 'SUNUEFI_TARGET=miro'):
+                        kernel.install(root, fmt, artifacts)
+                self.assertFalse(root.exists())
+                with patch.dict(os.environ, SUNUEFI_TARGET='piano'):
+                    self.assertEqual(kernel.inspect_for_target(artifacts), (manifest, 'identity'))
+
     @unittest.skipUnless(all(shutil.which(name) for name in (
         'makepkg', 'pacman', 'gpg', 'bsdtar', 'fakeroot', 'zstd')),
         'native pacman packaging tools required')
@@ -172,12 +189,17 @@ class KernelPackageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='kernel-native-') as folder:
             output = Path(folder)
             plan = {'format': 'debian', 'build': str(output), 'kernel_release': '7.3-piano-b1',
+                    'kernel': str(output / 'sealed-kernel'),
                     'version': '7.3+2', 'abi_version': '7.3+1',
                     'revision': kernel.DEBIAN_REVISION, 'package_epoch': 1}
-            with patch.object(boot, 'prepare_dtb', return_value=b'device tree fixture'):
+            manifest = {'command_line': 'rdinit=/pianoinit piano.root=LABEL=PIANOROOT ro rw',
+                        'board_target': 'miro', 'kernel_release': plan['kernel_release']}
+            with patch.dict(os.environ, SUNUEFI_TARGET='miro'), \
+                    patch('package.miro_dtb.checked_board', return_value=b'device tree fixture') as checked:
                 packages = boot.add_packages(
-                    plan, output, {'command_line': 'rdinit=/pianoinit piano.root=LABEL=PIANOROOT ro rw'},
+                    plan, output, manifest,
                     kernel.sha, image_modules=(('linux-piano-v4l2loopback-7.3-piano-b1', '0.15.4-1'),))
+            checked.assert_called_once_with(Path(plan['kernel']), manifest)
             self.assertEqual(len(packages), 4)
             for archive in packages:
                 destination = output / archive.stem

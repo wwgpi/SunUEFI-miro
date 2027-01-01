@@ -39,7 +39,7 @@ class KernelPolicyCacheTests(unittest.TestCase):
             (output/'Module.symvers').write_text('0x12345678\tmodule_symbol\tvmlinux\tEXPORT_SYMBOL\n')
             inputs={'tools/kernel.py':'producer-sha256'}
             tools={'sha256':{'clang':'compiler-sha256'}}
-            record={'status':'HOST_BUILT_FULL_CANDIDATE_NOT_HARDWARE_VERIFIED',
+            record={'status':'HOST_BUILT_FULL_CANDIDATE_NOT_HARDWARE_VERIFIED','board_target':'piano',
                     'source_commit':'a'*40,'source_tree':'b'*40,'inputs':inputs,'kernel_policy':policy['policy'],
                     'kernel_policy_sha256':policy['sha256'],'local_module_overrides':{'CONFIG_UHID':'m'},
                     'root_policy':'LABEL=PIANOROOT','command_line':'rdinit=/pianoinit piano.root=LABEL=PIANOROOT',
@@ -52,7 +52,8 @@ class KernelPolicyCacheTests(unittest.TestCase):
 
             def reusable():
                 return full.matching_build(record,'a'*40,inputs,full.kernel_policy_identity(root),
-                                           {'CONFIG_UHID':'m'},'LABEL=PIANOROOT',record['command_line'],tools,output)
+                                           {'CONFIG_UHID':'m'},'LABEL=PIANOROOT',record['command_line'],tools,output,
+                                           artifacts=output,target='piano')
 
             self.assertTrue(reusable())
             release['login']['autologin']=not release['login']['autologin']
@@ -81,7 +82,7 @@ class KernelPolicyCacheTests(unittest.TestCase):
             policy=full.kernel_policy_identity(ROOT)
             hashes={'recipe.py':'source-digest'};modules={'CONFIG_UHID':'m'}
             tools={'sha256':{'clang':'compiler-digest'}}
-            record={'status':'HOST_BUILT_FULL_CANDIDATE_NOT_HARDWARE_VERIFIED',
+            record={'status':'HOST_BUILT_FULL_CANDIDATE_NOT_HARDWARE_VERIFIED','board_target':'piano',
                     'source_commit':'a'*40,'source_tree':'b'*40,'inputs':hashes,'kernel_policy':policy['policy'],
                     'kernel_policy_sha256':policy['sha256'],'local_module_overrides':modules,
                     'root_policy':'LABEL=PIANOROOT','command_line':'piano.root=LABEL=PIANOROOT',
@@ -91,10 +92,11 @@ class KernelPolicyCacheTests(unittest.TestCase):
 
             def reusable(candidate):
                 return full.matching_build(candidate,'a'*40,hashes,policy,modules,
-                                           'LABEL=PIANOROOT',record['command_line'],tools,output)
+                                           'LABEL=PIANOROOT',record['command_line'],tools,output,
+                                           artifacts=output,target='piano')
 
             self.assertTrue(reusable(record))
-            for key,value in (('source_commit','c'*40),('source_tree','c'*40),
+            for key,value in (('board_target','miro'),('source_commit','c'*40),('source_tree','c'*40),
                               ('inputs',{}),('local_module_overrides',{}),('kernel_release','7.3.3-piano'),
                               ('root_policy','ram'),('command_line','changed'),
                               ('toolchain',{'sha256':{'clang':'other-compiler'}}),
@@ -103,6 +105,66 @@ class KernelPolicyCacheTests(unittest.TestCase):
                     self.assertFalse(reusable({**record,key:value}))
             (output/'include/config/kernel.release').write_text('7.3.3-piano\n')
             self.assertFalse(reusable(record))
+
+    def test_miro_reuse_binds_device_tree_to_board_release_and_bytes(self):
+        from package.miro_dtb import digest
+        def identity(raw):
+            return {'target':'miro','sha256':digest(raw)}
+
+        # Isolate the cache metadata checks from hardware-specific validation.
+        with tempfile.TemporaryDirectory() as directory, patch('package.miro_dtb.validate_board',identity):
+            artifacts=Path(directory)
+            board=artifacts/'board.dtb'
+            board.write_bytes(b'kernel device tree')
+            dtb={'target':'miro','kernel_release':'release','sha256':full.sha(board),'source_sha256':'a'*64}
+            record={'board_target':'miro','kernel_release':'release','dtb':dtb}
+            self.assertTrue(full.board_matches(record,artifacts,'miro'))
+            self.assertFalse(full.board_matches(record,artifacts,'piano'))
+            for field,value in (('target','piano'),('source_sha256',''),('source_sha256',None),('kernel_release','previous')):
+                with self.subTest(field=field):
+                    self.assertFalse(full.board_matches({**record,'dtb':{**dtb,field:value}},artifacts,'miro'))
+            board.write_bytes(b'changed')
+            self.assertFalse(full.board_matches(record,artifacts,'miro'))
+            self.assertFalse(full.board_matches({'board_target':'piano'},artifacts,'piano'))
+            board.unlink()
+            self.assertFalse(full.board_matches(record,artifacts,'miro'))
+
+    def test_miro_cache_rejects_a_correctly_hashed_tablet_tree(self):
+        from compose_piano_dtb import write_fdt
+        with tempfile.TemporaryDirectory() as directory:
+            artifacts=Path(directory)
+            board=artifacts/'board.dtb'
+            board.write_bytes(write_fdt({'tree':{'/':{'compatible':b'xiaomi,piano\0qcom,sm8750\0'}},
+                                         'reservations':[],'boot_cpu':0}))
+            dtb={'target':'miro','kernel_release':'release','sha256':full.sha(board),'source_sha256':'a'*64}
+            record={'board_target':'miro','kernel_release':'release','dtb':dtb}
+            self.assertFalse(full.board_matches(record,artifacts,'miro'))
+
+    def test_miro_disk_profile_keeps_storage_modular_and_excludes_piano_charging(self):
+        piano=full.release_overrides(ROOT,'piano')
+        miro=full.release_overrides(ROOT,'miro')
+        self.assertEqual({k:v for k,v in miro.items() if k not in piano}, {
+            'CONFIG_DRM_PANEL_NOVATEK_NT37801':'y',
+            'CONFIG_TOUCHSCREEN_FOCALTECH_FT3683_SPI':'m',
+            'CONFIG_SND_SOC_TFA9865':'m', 'CONFIG_BATTERY_MIRO_MCA':'m',
+            'CONFIG_BATTERY_PIANO_MCA':'n', 'CONFIG_POWER_RESET_PIANO':'n'})
+        self.assertEqual({k:miro[k] for k in piano},piano)
+        baseline={f'CONFIG_{name}':value for name,value in full.REQUIRED.items()}
+        baseline.update(CONFIG_ARM_SCMI_PROTOCOL='y',CONFIG_ARM_SCMI_TRANSPORT_MAILBOX='y',CONFIG_ARM_SCMI_CPUFREQ='y')
+        def config(options):
+            return ''.join(f'{key}={value}\n' if value!='n' else f'# {key} is not set\n'
+                           for key,value in {**baseline,**options}.items())
+        public='CONFIG_BATTERY_PIANO_MCA=m\nCONFIG_SCSI_UFS_QCOM=m\nCONFIG_ARM_SMMU=m\n'
+        for options in (miro,piano):
+            result=full.validate_config(config(options),public,options)
+            self.assertEqual(result['SCSI_UFS_QCOM'],'m')
+            self.assertEqual(result['ARM_SMMU'],'m')
+            self.assertEqual(result['BATTERY_PIANO_MCA'],'n' if options is miro else 'm')
+        for key in set(miro)-set(piano):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                full.validate_config(config({**miro,key:'n' if miro[key]!='n' else 'y'}),public,miro)
+        with self.assertRaisesRegex(ValueError,'Incomplete miro'):
+            full.effective_config({'CONFIG_BATTERY_MIRO_MCA':'m'})
 
     def test_abi_identity_changes_with_real_build_inputs(self):
         policy=full.release_kernel_policy()
@@ -195,7 +257,8 @@ class PianoFullKernelTests(unittest.TestCase):
         public=(KERNEL/'arch/arm64/configs/piano_rootfs.config').read_text()
         config=path.read_text();modules=RECORD['local_module_overrides'];requirements=full.validate_config(config,public,modules)
         self.assertEqual(requirements['VIDEO_QCOM_CAMSS'],'m');self.assertEqual(requirements['DRM_MSM'],'m');self.assertEqual(requirements['SND_SOC_SC8280XP'],'m')
-        for symbol in ('VIDEO_OV32D40','HID_NANOSIC_WN8030','BATTERY_PIANO_MCA','CHARGER_SC8541','QCOM_Q6V5_PAS'):
+        mca='BATTERY_MIRO_MCA' if RECORD.get('board_target')=='miro' else 'BATTERY_PIANO_MCA'
+        for symbol in ('VIDEO_OV32D40','HID_NANOSIC_WN8030',mca,'CHARGER_SC8541','QCOM_Q6V5_PAS'):
             with self.subTest(symbol=symbol),self.assertRaises(ValueError):full.validate_config(config.replace('CONFIG_'+symbol+'=m','# CONFIG_'+symbol+' is not set'),public,modules)
 
     def test_boot_arguments_are_external_and_protect_android(self):

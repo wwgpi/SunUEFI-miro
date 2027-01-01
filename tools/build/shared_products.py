@@ -20,7 +20,7 @@ from build.cache import atomic_json, sha, source_identity
 
 FIRMWARE_INPUTS = ('build.sh', 'Makefile', '.gitmodules', 'sources.lock.json',
                    'requirements-build.txt', 'tools', 'uefi', 'patches/firmware',
-                   'patches/f2fs-tools', 'vendor/piano', 'config/piano-product.json',
+                   'patches/f2fs-tools', 'vendor/piano', 'vendor/miro', 'config/piano-product.json',
                    'config/uefi-ext4.json', 'config/simpleinit.static.uefi.cfg', 'android',
                    ':(exclude,literal)tools/check_host.py',
                    ':(exclude,literal)tools/build/check_patch_series.py',
@@ -59,15 +59,20 @@ def environment_identity():
     # Local use has no immutable OCI image ID. Bind the cache to actual tools;
     # the native kernel and firmware validators still check their own inputs.
     names = ('python3', 'clang', 'lld-link', 'llvm-objcopy', 'make', 'iasl', 'nasm',
-             'aarch64-linux-gnu-objcopy', 'aarch64-linux-gnu-nm', 'ccache')
+             'aarch64-linux-gnu-objcopy', 'aarch64-linux-gnu-nm', 'ccache', 'dtc')
     tools = {name: sha(Path(path).resolve()) for name in names
              if (path := shutil.which(name))}
     return {'architecture': platform.machine(), 'tools': tools}
 
 
 def identity(kind, root=ROOT):
+    from package.miro_dtb import target_name
+    target = target_name()
     root = Path(root).resolve()
     inputs = FIRMWARE_INPUTS if kind == 'firmware' else KERNEL_INPUTS
+    if kind == 'kernel' and target == 'miro':
+        from build_piano_full_kernel import MIRO_DTB_INPUTS
+        inputs = (*inputs, *MIRO_DTB_INPUTS)
     rows = source_identity(root, (*inputs, 'tools/build/shared_products.py',
                                    'tools/build/cache.py', 'tools/build_container.py',
                                    'config/build-container.json',
@@ -76,7 +81,7 @@ def identity(kind, root=ROOT):
         from build_piano_full_kernel import kernel_policy_identity
         rows['config/release.json'] = {'section': 'kernel',
                                        **kernel_policy_identity(root, with_packages=True)}
-    record = {'schema_version': 1, 'kind': kind,
+    record = {'schema_version': 1, 'kind': kind, 'board_target': target,
               'workspace': os.environ.get('SUNUEFI_CACHE_WORKSPACE', str(root)),
               'environment': environment_identity(), 'inputs': rows}
     digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
@@ -180,14 +185,15 @@ def verify_firmware(root=ROOT, source_build=False):
 
 
 def verify_kernel(root=ROOT):
-    from stage_piano_kernel_modules import inspect
-    manifest, digest = inspect(root / 'artifacts/kernels/release')
+    from package.kernel import inspect_for_target
+    manifest, digest = inspect_for_target(root / 'artifacts/kernels/release')
     return {'kernel_release': manifest['kernel_release'], 'manifest_sha256': digest}
 
 
 def check_kernel_hot_inputs(root=ROOT):
     """Refuse an incompatible restore before the normal builder can recompile."""
     import build_piano_full_kernel as kernel
+    from package.miro_dtb import target_name
     artifact = root / 'artifacts/kernels/release'
     record = json.loads((artifact / 'manifest.json').read_text())
     source = json.loads((root / 'build/release/source-manifest.json').read_text())
@@ -195,9 +201,13 @@ def check_kernel_hot_inputs(root=ROOT):
         raise ValueError('Shared kernel source differs from the selected release')
     if not kernel.kernel_policy_matches(record, kernel.kernel_policy_identity(root)):
         raise ValueError('Shared kernel policy differs or lacks section provenance; rebuild in the shared job')
-    for name, digest in record['inputs'].items():
-        if sha(root / name) != digest:
-            raise ValueError('Shared kernel build input differs: ' + name)
+    target = target_name()
+    if not kernel.board_matches(record, artifact, target):
+        raise ValueError('Shared kernel board or device tree differs from the selected target')
+    # Check the producer's complete input set before --rebuild can turn a
+    # verification-only cache hit into a rebuild of a different generation.
+    if record.get('inputs') != kernel.build_input_hashes(root, target):
+        raise ValueError('Shared kernel build inputs differ or are incomplete')
     _, tools = kernel.toolchain()
     if tools['sha256'] != record['toolchain']['sha256']:
         raise ValueError('Shared kernel toolchain differs; rebuild in the shared job')
@@ -208,15 +218,7 @@ def check_kernel_hot_inputs(root=ROOT):
     if (sha(out / '.config') != record.get('config_sha256') or
             sha(out / 'Module.symvers') != record.get('module_symvers_sha256')):
         raise ValueError('Shared kernel configuration or Module.symvers differs')
-    fragments = (('piano-bluetooth.config', 'bluetooth'), ('piano-filesystem.config', 'filesystem'),
-                 ('piano-gamepad.config', 'gamepad'),
-                 ('piano-pen-charger.config', 'pen-charger'), ('piano-ir.config', 'ir'),
-                 ('piano-flash.config', 'flash'), ('piano-cpucp-early.config', 'early-cpucp'),
-                 ('piano-userspace-security.config', 'userspace-security'),
-                 ('piano-sleep.config', 'sleep'), ('piano-platform.config', 'platform'))
-    overrides = {}
-    for name, kind in fragments:
-        overrides.update(kernel.module_overrides((root / 'linux/configs' / name).read_text(), kind))
+    overrides = kernel.release_overrides(root, target)
     if record.get('local_module_overrides') != overrides:
         raise ValueError('Shared kernel configuration overrides differ')
     compiler = root / 'build/kernel-worktrees' / (

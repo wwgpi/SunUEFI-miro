@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the exact public complete Piano candidate, isolated O and RAM-root policy.
+"""Build the selected board's release kernel with isolated output and root policy.
 
 Prepared snapshots stay immutable. Only the locked build-owned compiler checkout
 is switched; no rescue-pin, guest, device or partition operation.
@@ -68,6 +68,23 @@ SLEEP_OVERRIDES={'CONFIG_QCOM_SMP2P_SLEEPSTATE':'y',
                  'CONFIG_RTC_HCTOSYS':'y','CONFIG_RTC_HCTOSYS_DEVICE':'"rtc0"',
                  'CONFIG_RTC_SYSTOHC':'n'}
 PM_DEBUG_OVERRIDES={'CONFIG_PM_DEBUG':'y','CONFIG_PM_SLEEP_DEBUG':'y'}
+# Keep UFS and the SMMU modular for disk bootstrap. The two MCA drivers
+# compete for the same PMIC GLINK endpoint; Piano's shutdown writer is not
+# part of the phone's charging path.
+MIRO_OVERRIDES={
+    'CONFIG_DRM_PANEL_NOVATEK_NT37801':'y',
+    'CONFIG_TOUCHSCREEN_FOCALTECH_FT3683_SPI':'m',
+    'CONFIG_SND_SOC_TFA9865':'m',
+    'CONFIG_BATTERY_MIRO_MCA':'m',
+    'CONFIG_BATTERY_PIANO_MCA':'n',
+    'CONFIG_POWER_RESET_PIANO':'n',
+}
+MIRO_DTB_INPUTS=('tools/package/miro_dtb.py','tools/build_miro_ram_boot.py',
+                 'tools/compose_piano_dtb.py','tools/plan_piano_dram.py',
+                 'vendor/miro/dtb/miro.dtb','tools/piano_vendor_inputs.py')
+MIRO_DTB_BASE='qcom/sm8750-xiaomi-piano.dtb'
+RELEASE_FRAGMENTS=('bluetooth','filesystem','gamepad','pen-charger','ir','flash',
+                   'early-cpucp','userspace-security','sleep','platform')
 PLATFORM_OVERRIDES={key:'n' for key in (
     'CONFIG_BATTERY_QCOM_BATTMGR',
     'CONFIG_IMX_SCMI_LMM_DRV','CONFIG_IMX_SCMI_CPU_DRV','CONFIG_IMX_SCMI_MISC_DRV',
@@ -111,7 +128,7 @@ PLATFORM_OVERRIDES.update({'CONFIG_FTRACE': 'y', 'CONFIG_ENABLE_DEFAULT_TRACERS'
 PLATFORM_OVERRIDES.update({'CONFIG_ANDROID_BINDER_IPC': 'y', 'CONFIG_ANDROID_BINDERFS': 'y',
                            'CONFIG_ANDROID_BINDER_DEVICES': '"binder,hwbinder,vndbinder"'})
 ALLOWED_OVERRIDES={**BLUETOOTH_OVERRIDES,**FILESYSTEM_OVERRIDES,**GAMEPAD_OVERRIDES,**PEN_CHARGER_OVERRIDES,**IR_OVERRIDES,**FLASH_OVERRIDES,**EARLY_CPUCP_OVERRIDES,
-                   **USERSPACE_SECURITY_OVERRIDES,**SLEEP_OVERRIDES,**PM_DEBUG_OVERRIDES,**PLATFORM_OVERRIDES}
+                   **USERSPACE_SECURITY_OVERRIDES,**SLEEP_OVERRIDES,**PM_DEBUG_OVERRIDES,**PLATFORM_OVERRIDES,**MIRO_OVERRIDES}
 
 
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -170,7 +187,26 @@ def kernel_release_matches(record,out):
     return release.endswith(suffix) and path.is_file() and path.read_text().strip()==release
 
 
-def matching_build(previous,commit,hashes,policy,modules,root_policy,root_command,tools,out):
+def board_matches(record,artifacts,target):
+    if record.get('board_target')!=target:
+        return False
+    dtb=record.get('dtb')
+    board=artifacts/'board.dtb'
+    if target=='piano':
+        return dtb is None and not board.exists() and not board.is_symlink()
+    if (target!='miro' or not record.get('kernel_release') or not isinstance(dtb,dict) or
+            not isinstance(dtb.get('source_sha256'),str)):
+        return False
+    # Matching bytes alone do not establish that the file describes a phone.
+    from package.miro_dtb import checked_board
+    try:
+        checked_board(artifacts,record)
+    except (KeyError,OSError,ValueError):
+        return False
+    return True
+
+
+def matching_build(previous,commit,hashes,policy,modules,root_policy,root_command,tools,out,*,artifacts,target):
     return (previous.get('status')=='HOST_BUILT_FULL_CANDIDATE_NOT_HARDWARE_VERIFIED' and
             previous.get('source_commit')==commit and previous.get('inputs')==hashes and
             kernel_policy_matches(previous,policy) and
@@ -179,7 +215,7 @@ def matching_build(previous,commit,hashes,policy,modules,root_policy,root_comman
             (out/'.config').is_file() and sha(out/'.config')==previous.get('config_sha256') and
             (out/'Module.symvers').is_file() and (out/'include/config/kernel.release').is_file() and
             previous.get('module_symvers_sha256')==sha(out/'Module.symvers') and
-            kernel_release_matches(previous,out))
+            kernel_release_matches(previous,out) and board_matches(previous,artifacts,target))
 
 
 def config_values(raw):
@@ -214,8 +250,37 @@ def module_overrides(fragment,kind='bluetooth'):
     return dict(expected)
 
 
+def release_fragments(root):
+    for kind in RELEASE_FRAGMENTS:
+        name='cpucp-early' if kind=='early-cpucp' else kind
+        yield root/'linux/configs'/f'piano-{name}.config',kind
+
+
+def build_input_hashes(root,target):
+    inputs=[path for path,_ in release_fragments(root)]
+    inputs.extend((root/'tools/build_piano_full_kernel.py',root/'tools/build_kernel.py',
+                   root/'tools/prepare_linux_modules.py',root/'tools/desktop/prepare_kernel_llvm.py',
+                   root/'tools/desktop/package_build.py',root/'config/kernel-llvm.json'))
+    if target=='miro':
+        inputs.extend(root/name for name in MIRO_DTB_INPUTS)
+    return {path.relative_to(root).as_posix():sha(path) for path in inputs}
+
+
+def release_overrides(root,target):
+    modules={}
+    for path,kind in release_fragments(root):
+        modules.update(module_overrides(path.read_text(),kind))
+    if target=='miro':
+        modules.update(MIRO_OVERRIDES)
+    elif target!='piano':
+        raise ValueError('Unknown kernel board: '+target)
+    return modules
+
+
 def validate_module_overrides(values):
     if any(key not in ALLOWED_OVERRIDES or value!=ALLOWED_OVERRIDES[key]for key,value in values.items()):raise ValueError('Unknown product kernel configuration override')
+    if MIRO_OVERRIDES.keys() & values.keys() and not MIRO_OVERRIDES.keys() <= values.keys():
+        raise ValueError('Incomplete miro kernel configuration')
     flash=set(values)&set(FLASH_OVERRIDES)
     if flash and flash!=set(FLASH_OVERRIDES):raise ValueError('Flash requires all four reviewed options')
     return values
@@ -285,12 +350,14 @@ def validate_config(config,public,modules=None):
     for key,value in modules.items():
         if values.get(key,'n')!=value:raise ValueError('Local module requirement lost: '+key)
     for key,value in REQUIRED.items():
-        if values.get('CONFIG_'+key,'n')!=value:raise ValueError('Full driver/userspace requirement lost: CONFIG_'+key)
+        symbol='CONFIG_'+key
+        if values.get(symbol,'n')!=modules.get(symbol,value):raise ValueError('Full driver/userspace requirement lost: '+symbol)
     return {**{key:values.get('CONFIG_'+key,'n')for key in REQUIRED},**{key.removeprefix('CONFIG_'):value for key,value in modules.items()}}
 
 
 def toolchain():
     import platform
+    from package.miro_dtb import target_name
     env=os.environ.copy();bundled=Path(os.environ.get('SUNUEFI_TOOLCHAIN_ROOT',ROOT/'build/host-tools/usr'))
     env['PATH']=str(bundled/'bin')+os.pathsep+env.get('PATH','')
     env['LD_LIBRARY_PATH']=str(bundled/'lib')+(os.pathsep+env['LD_LIBRARY_PATH']if env.get('LD_LIBRARY_PATH')else '')
@@ -306,6 +373,9 @@ def toolchain():
     cross=platform.machine() not in ('arm64','aarch64')
     if cross:names+=('aarch64-linux-gnu-gcc',)
     binaries={name:shutil.which(name,path=env['PATH'])for name in names}
+    if target_name()=='miro':
+        # The phone tree is compiled by the Python process, outside Kbuild's PATH.
+        binaries['dtc']=shutil.which('dtc')
     if any(path is None for path in binaries.values()):raise ValueError('Missing full build dependencies: '+str([name for name,path in binaries.items()if path is None]))
     cc=[binaries['ccache'],binaries['clang']]if cached else[binaries['clang']]
     if cross:
@@ -349,6 +419,7 @@ def seal_modules(folder,release,required_builtin=()):
 
 def main():
     from desktop.package_build import default_jobs
+    from package.miro_dtb import target_name
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--jobs',type=int,default=default_jobs());parser.add_argument('--root',default='ram');parser.add_argument('--configure-only',action='store_true')
     parser.add_argument('--worktree',type=Path,default=WORK)
     parser.add_argument('--commit',default=COMMIT)
@@ -367,22 +438,8 @@ def main():
         raise ValueError('Compiler checkout must be a separate physical build-owned directory')
     verify_source(work,commit);public=work/'arch/arm64/configs/piano_rootfs.config'
     root_command=command_line(args.root)
-    bluetooth=ROOT/'linux/configs/piano-bluetooth.config';flash=ROOT/'linux/configs/piano-flash.config'
-    pen_charger=ROOT/'linux/configs/piano-pen-charger.config';ir=ROOT/'linux/configs/piano-ir.config'
-    early_cpucp=ROOT/'linux/configs/piano-cpucp-early.config'
-    userspace_security=ROOT/'linux/configs/piano-userspace-security.config'
-    sleep=ROOT/'linux/configs/piano-sleep.config'
-    filesystem=ROOT/'linux/configs/piano-filesystem.config'
-    gamepad=ROOT/'linux/configs/piano-gamepad.config'
-    modules={**module_overrides(bluetooth.read_text()),**module_overrides(filesystem.read_text(),'filesystem'),
-             **module_overrides(gamepad.read_text(),'gamepad'),
-             **module_overrides(pen_charger.read_text(),'pen-charger'),
-             **module_overrides(ir.read_text(),'ir'),
-             **module_overrides(flash.read_text(),'flash'),
-             **module_overrides(early_cpucp.read_text(),'early-cpucp'),
-             **module_overrides(userspace_security.read_text(),'userspace-security'),
-             **module_overrides(sleep.read_text(),'sleep'),
-             **module_overrides((ROOT/'linux/configs/piano-platform.config').read_text(),'platform')}
+    target=target_name()
+    modules=release_overrides(ROOT,target)
     if args.pm_debug:
         modules.update(PM_DEBUG_OVERRIDES)
     policy=kernel_policy_identity()
@@ -401,11 +458,12 @@ def main():
     source_base=verify_source(work,commit)
     tree=text(['git','rev-parse','HEAD^{tree}'],work)
     compiler_checkout(work,compiler,commit,tree)
-    hashes={str(path.relative_to(ROOT)):sha(path)for path in (bluetooth,filesystem,gamepad,pen_charger,ir,flash,early_cpucp,userspace_security,sleep,ROOT/'linux/configs/piano-platform.config',Path(__file__),ROOT/'tools/build_kernel.py',ROOT/'tools/prepare_linux_modules.py',ROOT/'tools/desktop/prepare_kernel_llvm.py',ROOT/'tools/desktop/package_build.py',ROOT/'config/kernel-llvm.json')}
+    hashes=build_input_hashes(ROOT,target)
     if marker.exists():
         previous=json.loads(marker.read_text())
         if (not args.configure_only and matching_build(
-                previous,commit,hashes,policy,modules,args.root,root_command,tools,out)):
+                previous,commit,hashes,policy,modules,args.root,root_command,tools,out,
+                artifacts=artifacts,target=target)):
             from stage_piano_kernel_modules import inspect
             inspect(artifacts)
             print('Reusing the complete matching kernel and modules: '+previous['kernel_release'],flush=True)
@@ -441,10 +499,12 @@ def main():
       'config_sha256':config_hash,'toolchain':tools,'root_policy':args.root,'command_line':root_command,
       'full_profile_requirements':requirements,'local_module_overrides':modules,'hardware_verified':False,'device_operation_performed':False,'android_userdata_selected':False,
       'safe_pianoinit_external_bundle_required':True,'public_bt_le_enabled':config_values((out/'.config').read_text()).get('CONFIG_BT_LE')=='y',
-      'dtb':None,'status':'CONFIGURED_NOT_BUILT'if args.configure_only else 'BUILDING_NOT_BOOTABLE'}
+      'board_target':target,'dtb':None,'status':'CONFIGURED_NOT_BUILT'if args.configure_only else 'BUILDING_NOT_BOOTABLE'}
     shutil.copyfile(out/'.config',artifacts/'config');pending=out/'full-build-pending.json';pending.write_text(json.dumps(state,indent=2)+'\n')
     if args.configure_only:print(json.dumps({'status':state['status'],'config_sha256':config_hash,'requirements':len(requirements)}));return
-    run(command+[f'-j{args.jobs}','Image','modules'],env=env);fresh()
+    targets=['Image','modules']
+    if target=='miro':targets.append(MIRO_DTB_BASE)
+    run(command+[f'-j{args.jobs}',*targets],env=env);fresh()
     image=out/'arch/arm64/boot/Image';state['image']=image_info(image)
     if not state['image']['efi_stub']:raise ValueError('Complete public candidate has no EFI stub')
     state['kernel_release']=(out/'include/config/kernel.release').read_text().strip()
@@ -453,7 +513,22 @@ def main():
     install=artifacts/'modules'
     if install.exists():shutil.rmtree(install)
     run(command+[f'INSTALL_MOD_PATH={install}','INSTALL_MOD_STRIP=1','modules_install'],env=env);fresh()
-    state['modules'],state['module_summary']=seal_modules(install,state['kernel_release'],required_builtin=('qcom_cpucp_mbox',))
+    builtin=('qcom_cpucp_mbox',)
+    if target=='miro':builtin+=('panel_novatek_nt37801',)
+    state['modules'],state['module_summary']=seal_modules(install,state['kernel_release'],required_builtin=builtin)
+    if target=='miro':
+        from package.miro_dtb import seal_board
+        names={row['name'] for row in state['modules']}
+        missing={'focaltech_ft3683_spi','miro_mca','snd_soc_tfa9865'}-names
+        if missing:raise ValueError('Missing miro modules: '+', '.join(sorted(missing)))
+        if 'piano_mca' in names:raise ValueError('Conflicting Piano MCA driver in miro modules')
+        base=out/'arch/arm64/boot/dts'/MIRO_DTB_BASE
+        state['dtb']=seal_board(base,artifacts,state['kernel_release'])
+        if not board_matches(state,artifacts,target) or state['dtb']['source_sha256']!=sha(base):
+            raise ValueError('Sealed miro device tree differs from the kernel build')
+    else:
+        # A reused output directory must not advertise the previous phone tree.
+        (artifacts/'board.dtb').unlink(missing_ok=True)
     for name,source in (('Image',image),('System.map',out/'System.map')):shutil.copyfile(source,artifacts/name)
     fresh();state['status']='HOST_BUILT_FULL_CANDIDATE_NOT_HARDWARE_VERIFIED'
     temporary=marker.with_suffix('.json.tmp');temporary.write_text(json.dumps(state,indent=2)+'\n');os.replace(temporary,marker);pending.unlink()
