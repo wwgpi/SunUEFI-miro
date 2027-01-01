@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an offline Piano bundle with real FAT/ext4 tools; never access a device."""
+"""Build an offline SunUEFI bundle with real FAT/ext4 tools; never access a device."""
 import argparse
 from collections import Counter
 import gzip
@@ -19,6 +19,7 @@ from make_kernel_initramfs import inspect_newc
 from build_piano_ram_bootstrap import guest_resolve
 from prepare_boot_files import fdt_info, image_info, initramfs_info
 from compose_piano_dtb import read_fdt, write_fdt
+from package.miro_dtb import checked_board, target_name, validate_board
 
 ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
@@ -639,6 +640,95 @@ def ext4(root, target, size, label, epoch, rows, work):
             require(saved.is_file() and xattr_equal(attr, saved.read_bytes(), os.getxattr(root / name, attr, follow_symlinks=False)), 'ext4 xattr/ACL mismatch: ' + name)
 
 
+def check_miro_firmware(uefi, firmware, board):
+    from product_contract import validate_build_manifest
+    from piano_vendor_inputs import BOARD_DTB
+
+    # The shared product identity is not the filename of the phone image.
+    validate_build_manifest(record(ROOT / 'config/piano-product.json'), firmware)
+    image = firmware.get('files', {}).get(uefi.name, {})
+    require(image.get('sha256') and image.get('bytes') == uefi.stat().st_size,
+            'Missing or incorrect miro firmware file record')
+    reference = firmware.get('vendor_inputs', {}).get('files', {}).get(BOARD_DTB)
+    require(reference and reference == board.get('firmware_reference_sha256'),
+            'Firmware and Linux device trees use different miro references')
+
+
+def check_miro_inputs(args, kernel, manifest, dtb, release, root):
+    require(not (args.cpu_model_overlay or args.dtb_overlay or args.panel_vendor),
+            'Do not apply tablet overlays or panel selection to the sealed miro DTB')
+    require(dtb == kernel / 'board.dtb' and manifest.get('kernel_release') == release,
+            'miro requires the device tree from the selected kernel build')
+    require(manifest.get('status') == 'HOST_BUILT_FULL_CANDIDATE_NOT_HARDWARE_VERIFIED' and
+            manifest.get('image', {}).get('sha256') and manifest.get('root_policy') == 'LABEL=PIANOROOT',
+            'Expected a completed miro disk kernel build')
+    board = checked_board(kernel, manifest)
+    from build_piano_full_kernel import MIRO_OVERRIDES, config_values
+    config = kernel / 'config'
+    require(sha(config) == manifest.get('config_sha256'), 'Missing or mismatched miro kernel config')
+    values = config_values(config.read_text())
+    for name, value in MIRO_OVERRIDES.items():
+        require(values.get(name, 'n') == value, 'Incorrect miro kernel option: ' + name)
+    # These paths are the kernel-install ABI, not a device identity. Never let
+    # an OS update silently reinstall a different board on the next boot.
+    candidates = [root / 'usr/lib' / ('linux-image-' + release) / 'piano/board.dtb',
+                  root / 'usr/lib/modules' / release / 'dtb/piano/board.dtb']
+    installed = [path for path in candidates if path.exists() or path.is_symlink()]
+    require(installed and all(not p.is_symlink() and p.is_file() and p.resolve().is_relative_to(root)
+                              and p.read_bytes() == board for p in installed),
+            'Root filesystem has no matching miro kernel-install device tree')
+
+
+def check_miro_bootstrap(kernel, manifest, initrd_meta, root, entries):
+    from build_piano_disk_bootstrap import module_closure, module_name
+
+    release = manifest['kernel_release']
+    files = {row['name']: row for row in entries if stat.S_ISREG(row['mode'])}
+    init = files.get('pianoinit')
+    require(init and init['mode'] & 0o111 and init['data'] and files.get('init', {}).get('data') == init['data'] and
+            hashlib.sha256(init['data']).hexdigest() == initrd_meta.get('entry_sha256'),
+            'Expected the matching executable /pianoinit')
+    for name, value in (('kernel-release', release), ('root-label', 'PIANOROOT'),
+                        ('root-partname', 'sunuefi_root')):
+        require(files.get('etc/piano/' + name, {}).get('data', b'').strip() == value.encode(),
+                'Incorrect miro initramfs ' + name)
+
+    prefix = 'lib/modules/' + release + '/'
+    modules = manifest.get('modules', [])
+    names = {row['name'] for row in modules}
+    require({'focaltech_ft3683_spi', 'miro_mca', 'snd_soc_tfa9865'} <= names and 'piano_mca' not in names,
+            'Missing or conflicting miro modules')
+    expected = {row['path']: row['sha256'] for row in modules}
+    require(len(expected) == len(modules), 'Duplicate kernel module path')
+    directory = guest_resolve(root, '/lib/modules/' + release)
+    if not directory.is_dir():
+        directory = guest_resolve(root, '/usr/lib/modules/' + release)
+    for path, digest in expected.items():
+        require(path.startswith(prefix) and '..' not in PurePosixPath(path).parts,
+                'Module does not belong to the selected kernel')
+        installed = directory / path[len(prefix):]
+        require(installed.resolve().is_relative_to(root) and installed.is_file() and sha(installed) == digest,
+                'Rootfs module differs from the miro kernel: ' + path)
+    require(not any(module_name(p) == 'piano_mca' for p in directory.rglob('*.ko')),
+            'Conflicting Piano MCA module in miro rootfs')
+
+    # The load list is consumed before the root partition is accessible.
+    # Derive it from the same sealed dependency indexes as the bootstrap builder.
+    indexes = manifest.get('module_summary', {}).get('index_sha256', {})
+    for name in ('modules.dep', 'modules.builtin', 'modules.softdep'):
+        path = kernel / 'modules' / prefix / name
+        require(path.is_file() and sha(path) == indexes.get(prefix + name), 'Mismatched module index: ' + name)
+    ordered, _ = module_closure(kernel / 'modules' / prefix)
+    order = ''.join(f'{module_name(p)} /{prefix}{p}\n' for p in ordered)
+    require(ordered and files.get('etc/piano/modules-load-order', {}).get('data') == order.encode(),
+            'Incorrect miro bootstrap module order')
+    included = {name for name in files if name.startswith('lib/modules/') and name.endswith('.ko')}
+    require({prefix + name for name in ordered} <= included, 'Missing miro bootstrap module')
+    for name in included:
+        require(hashlib.sha256(files[name]['data']).hexdigest() == expected.get(name),
+                'Initramfs module differs from the miro kernel: ' + name)
+
+
 def package(args):
     uefi, kernel, dtb, initrd, root = [Path(getattr(args, n)).absolute() for n in ('uefi', 'kernel', 'dtb', 'initramfs', 'rootfs')]
     require(not root.is_symlink(), 'Rootfs must not be a host symlink')
@@ -653,17 +743,36 @@ def package(args):
     require(re.fullmatch('LABEL=[A-Za-z0-9_-]{1,16}', args.root_selector), 'Portable bundle requires a filesystem LABEL root selector')
     metas = [record(uefi.parent / 'manifest.json'), record(kernel / 'manifest.json'), record(dtb.parent / 'manifest.json'), record(initrd.parent / 'manifest.json')]
     image = kernel / 'Image'
+    target = target_name()
+    require(uefi.name == ('MiroUEFI-product.img' if target == 'miro' else 'PianoUEFI-product.img') and
+            metas[1].get('board_target', 'piano') == target,
+            'Firmware and kernel must match SUNUEFI_TARGET')
+    if target == 'miro':
+        # The sealed board lives next to Image. Its hash is in the kernel
+        # manifest, not in a standalone vendor DTB manifest.
+        metas[2] = metas[1]
+        check_miro_firmware(uefi, metas[0], metas[1].get('dtb') or {})
+    else:
+        require(metas[0].get('artifact', uefi.name) == uefi.name, 'Firmware must match SUNUEFI_TARGET')
     hashes = [component(p, m, getattr(args, key + '_sha256'), kind) for p, m, key, kind in zip((uefi, image, dtb, initrd), metas,
-              ('uefi', 'kernel', 'dtb', 'initramfs'), ('uefi', 'image', 'output', 'initramfs'))]
+              ('uefi', 'kernel', 'dtb', 'initramfs'), ('uefi', 'image', 'dtb' if target == 'miro' else 'output', 'initramfs'))]
     require(metas[1].get('source_dirty') is not True and metas[1].get('source_clean') is not False
             and not any(word in metas[1].get('status', '').upper() for word in ('FAILED', 'INCOMPLETE')), 'Kernel manifest is not a completed clean build')
     release = args.kernel_release or metas[1].get('kernel_release')
     require(isinstance(release, str) and re.fullmatch('[A-Za-z0-9._+-]{1,128}', release), 'Missing/invalid kernel release')
+    if target == 'miro':
+        check_miro_inputs(args, kernel, metas[1], dtb, release, root)
     for meta in metas[1:]:
         require(not meta.get('kernel_release') or meta['kernel_release'] == release, 'Component kernel release mismatch')
     require(args.rootfs_manifest is None or args.rootfs_manifest.is_file(), 'Rootfs manifest does not exist')
     root_meta = record(args.rootfs_manifest or root.parent / 'manifest.json')
     require(not root_meta.get('kernel_release') or root_meta['kernel_release'] == release, 'Rootfs manifest release mismatch')
+    if target == 'miro':
+        require(metas[3].get('initramfs_sha256') == hashes[3] and root_meta.get('initramfs') == metas[3],
+                'Rootfs and initramfs must come from the same miro build')
+        for meta in (metas[3], root_meta):
+            require(meta.get('kernel_release') == release and meta.get('kernel_manifest_sha256') and
+                    meta.get('root_policy') == args.root_selector, 'Missing miro kernel or root identity')
     for meta in [*metas[1:], root_meta]:
         policy = meta.get('root_policy') or meta.get('root_selector')
         require(not policy or policy == args.root_selector, 'Component root selector mismatch')
@@ -694,6 +803,8 @@ def package(args):
         ram = stream.read(128 * MIB + 1)
     require(len(ram) <= 128 * MIB, 'Initramfs exceeds the bounded bootstrap budget')
     entries = inspect_newc(ram)
+    if target == 'miro':
+        check_miro_bootstrap(kernel, metas[1], metas[3], root, entries)
     embedded = {r['name']: r['data'] for r in entries}
     require('init' in embedded or 'pianoinit' in embedded, 'Initramfs has no init')
     if 'etc/piano/kernel-release' in embedded:
@@ -731,7 +842,7 @@ def package(args):
     work = output / '.work'
     work.mkdir()
     sources = (uefi, image, dtb, initrd)
-    names = ('PianoUEFI-product.img', 'Image', 'board.dtb', 'initramfs')
+    names = (uefi.name, 'Image', 'board.dtb', 'initramfs')
     for source, name, expected in zip(sources, names, hashes):
         shutil.copyfile(source, work / name)
         require(sha(work / name) == expected, 'Source changed while copying: ' + name)
@@ -744,16 +855,19 @@ def package(args):
         require(shutil.which('dtc') and shutil.which('fdtoverlay'), 'CPU model overlay needs dtc and fdtoverlay')
         dtb_derivation = apply_cpu_model_overlay(work / 'board.dtb', args.cpu_model_overlay, work)
     include_dirs, dtb_includes = (), None
-    if args.kernel_source:
+    if target == 'piano' and args.kernel_source:
         include_dirs, dtb_includes = prepare_dtb_includes(args.kernel_source, metas[1].get('source_commit'), work)
     extra_dtb_overlays = []
     for overlay in args.dtb_overlay:
         extra_dtb_overlays.append(apply_cpu_model_overlay(work / 'board.dtb', overlay, work,
                                                         cpu_only=False, include_dirs=include_dirs))
-    mainline_bindings = normalize_mainline_bindings(work / 'board.dtb')
+    mainline_bindings = normalize_mainline_bindings(work / 'board.dtb') if target == 'piano' else []
     panel_selection = None
     if args.panel_vendor:
         panel_selection = select_panel_vendor(work / 'board.dtb', args.panel_vendor)
+    if target == 'miro':
+        panel_selection = validate_board((work / 'board.dtb').read_bytes())
+        require(panel_selection['sha256'] == hashes[2], 'Sealed miro DTB changed during packaging')
     # Omit the sort key from the shared entry so distro-managed entries take priority.
     os_release = b'PRETTY_NAME="Linux"\n'
     loader_config = work / 'loader.conf'
@@ -789,9 +903,9 @@ def package(args):
     run(['mkfs.vfat', '--invariant', '-S', '4096', '-F', '32', '-n', 'SUNUEFI_ESP', esp])
     esp_tree = work / 'esp-tree'
     for destination, path in esp_files.items():
-        target = esp_tree / destination.lstrip('/')
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, target)
+        dest = esp_tree / destination.lstrip('/')
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, dest)
     for path in [*esp_tree.rglob('*'), esp_tree]:
         os.utime(path, (max(args.epoch, 315532800),) * 2)
     # Copy the directory tree with preserved times too. mmd stamps directories
@@ -811,7 +925,8 @@ def package(args):
     shutil.move(work / names[0], output / names[0])
     result = {'schema_version': 1, 'status': 'HOST_BUILT_NOT_DEVICE_READY', 'kernel_release': release, 'root_policy': args.root_selector,
               'command_line': command_line,
-              'epoch': args.epoch, 'boot_layout': layout,
+              'epoch': args.epoch, 'boot_layout': layout, 'board_target': target,
+              'boot_dtb_sha256': sha(work / 'board.dtb'),
               'uki': {'sections': uki_sections, 'ukify_sha256': sha(ukify),
                       'stub_sha256': sha(stub)} if layout == 'uki' else None,
               'device_operation_performed': False, 'device_ready': False,

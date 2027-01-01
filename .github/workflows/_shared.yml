@@ -317,12 +317,22 @@ jobs:
       - name: Stage the shared firmware downloads
         if: matrix.kind == 'firmware'
         run: |
+          set -euo pipefail
           mkdir -p artifacts/downloads/module artifacts/downloads/uefi
-          cp artifacts/android/SunUEFI-*.zip artifacts/downloads/module/
-          product=$(ls artifacts/product/MiroUEFI-product.img \
-                    artifacts/product/PianoUEFI-product.img 2>/dev/null | head -1)
-          test -n "$product" || { echo 'no UEFI product image'; ls -l artifacts/product; exit 1; }
-          cp "$product" artifacts/downloads/uefi/SunUEFI-UEFI-Fastboot.img
+          module=$(jq -er '.zip | split("/")[-1] | select(test("^SunUEFI-Miro-[^/]+[.]zip$"))' artifacts/android/manifest.json)
+          cp "artifacts/android/$module" artifacts/downloads/module/
+          cp artifacts/product/MiroUEFI-product.img artifacts/downloads/uefi/SunUEFI-UEFI-Fastboot.img
+          # The shared contract's artifact name is not the board-specific output filename.
+          jq -e --slurpfile product artifacts/product/manifest.json --slurpfile android artifacts/android/manifest.json \
+            --arg board "$(sha256sum vendor/miro/dtb/miro.dtb | cut -d' ' -f1)" \
+            --arg image "$(sha256sum artifacts/downloads/uefi/SunUEFI-UEFI-Fastboot.img | cut -d' ' -f1)" \
+            --arg zip "$(sha256sum "artifacts/downloads/module/$module" | cut -d' ' -f1)" '
+              .identity.board_target == "miro" and
+              .verification.product_sha256 == $image and .verification.module_sha256 == $zip and
+              $product[0].vendor_inputs.files["vendor/miro/dtb/miro.dtb"] == $board and
+              $product[0].files["MiroUEFI-product.img"].sha256 == $image and
+              $android[0].same_product.product_sha256 == $image and $android[0].zip_sha256 == $zip
+            ' build/shared-products/firmware.json
           cp uefi/components/product-support/Library/ConsoleScale/OFL.txt artifacts/downloads/uefi/
       - name: Android assistant module
         if: matrix.kind == 'firmware'

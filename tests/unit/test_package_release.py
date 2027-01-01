@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,9 @@ from prepare_boot_files import LOAD_LIMIT
 
 class ReleasePackageTests(unittest.TestCase):
     def setUp(self):
+        target = patch.dict(os.environ, SUNUEFI_TARGET='piano')
+        target.start()
+        self.addCleanup(target.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.base = Path(self.temp.name)
         self.root = self.base / 'rootfs'
@@ -73,6 +77,125 @@ class ReleasePackageTests(unittest.TestCase):
 
     def write_manifest(self, folder, data):
         (folder / 'manifest.json').write_text(json.dumps(data))
+
+    def miro_firmware(self):
+        self.uefi = self.uefi.rename(self.uefi.with_name('MiroUEFI-product.img'))
+        self.args.uefi = self.uefi
+        product = pr.record(pr.ROOT / 'config/piano-product.json')
+        reference = 'vendor/miro/dtb/miro.dtb'
+        return {'target': 'product', 'artifact': product['artifact'], 'features': product['features'],
+                'shared_core': True, 'backend_initialization_required': True,
+                **product['boot_policy'], 'fastboot_mode': product['fastboot']['mode'],
+                'fastboot_surfaces': product['fastboot']['available_in'],
+                'files': {self.uefi.name: {'bytes': self.uefi.stat().st_size, 'sha256': pr.sha(self.uefi)}},
+                'vendor_inputs': {'files': {reference: pr.sha(pr.ROOT / reference)}}}
+
+    @patch.dict(os.environ, SUNUEFI_TARGET='miro')
+    def test_miro_product_identity_is_independent_of_the_image_filename(self):
+        from package.release import board_args
+        firmware = self.miro_firmware()
+        self.assertNotEqual(firmware['artifact'], self.uefi.name)
+        self.assertEqual(board_args({}), ['--uefi', 'artifacts/product/' + self.uefi.name,
+                                         '--dtb', 'artifacts/kernels/release/board.dtb'])
+        board = {'firmware_reference_sha256': pr.sha(pr.ROOT / 'vendor/miro/dtb/miro.dtb')}
+        pr.check_miro_firmware(self.uefi, firmware, board)
+        for change in ({'files': {}}, {'vendor_inputs': {}}, {'artifact': self.uefi.name}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                pr.check_miro_firmware(self.uefi, {**firmware, **change}, board)
+        with self.assertRaisesRegex(ValueError, 'different miro references'):
+            pr.check_miro_firmware(self.uefi, firmware, {'firmware_reference_sha256': '0' * 64})
+        with self.assertRaisesRegex(ValueError, 'SUNUEFI_TARGET'):
+            pr.package(self.args)  # Still points to the tablet kernel.
+
+    def miro_bootstrap(self):
+        from build_piano_disk_bootstrap import SEEDS
+        release = '6.6-fixture'
+        prefix = 'lib/modules/' + release + '/'
+        order = ''.join(f'{name} /{prefix}{name}.ko\n' for name in SEEDS)
+        init = b'#!/bin/sh\n'
+        files = {'pianoinit': init, 'init': init, 'etc/piano/kernel-release': release.encode(),
+                 'etc/piano/root-label': b'PIANOROOT\n', 'etc/piano/root-partname': b'sunuefi_root\n',
+                 'etc/piano/modules-load-order': order.encode()}
+        modules = []
+        for name in (*SEEDS, 'miro_mca', 'focaltech_ft3683_spi', 'snd_soc_tfa9865'):
+            path = prefix + name + '.ko'
+            (self.root / path).write_bytes(name.encode())
+            modules.append({'name': name, 'path': path, 'sha256': pr.sha(self.root / path)})
+            if name in SEEDS:
+                files[path] = name.encode()
+        directory = self.kernel / 'modules' / prefix
+        directory.mkdir(parents=True)
+        (directory / 'modules.dep').write_text(''.join(f'{name}.ko:\n' for name in SEEDS))
+        for index in ('modules.builtin', 'modules.softdep'):
+            (directory / index).touch()
+        indexes = {prefix + p.name: pr.sha(p) for p in directory.iterdir()}
+        manifest = {'kernel_release': release, 'modules': modules, 'module_summary': {'index_sha256': indexes}}
+        rows = [{'name': k, 'mode': stat.S_IFREG | 0o755, 'data': v} for k, v in files.items()]
+        return manifest, {'entry_sha256': hashlib.sha256(init).hexdigest()}, rows
+
+    def test_miro_bootstrap_checks_entry_root_and_actual_module_bytes(self):
+        kernel, meta, rows = self.miro_bootstrap()
+        def check(entries):
+            pr.check_miro_bootstrap(self.kernel, kernel, meta, self.root, entries)
+        check(rows)
+        for row in rows:
+            with self.subTest(missing=row['name']), self.assertRaises(ValueError):
+                check([other for other in rows if other != row])
+            with self.subTest(changed=row['name']), self.assertRaises(ValueError):
+                check([{**other, 'data': b'wrong'} if other == row else other for other in rows])
+        with self.assertRaisesRegex(ValueError, 'executable'):
+            check([{**rows[0], 'mode': stat.S_IFREG | 0o644}, *rows[1:]])
+        extra = self.root / 'lib/modules/6.6-fixture/piano-mca.ko'
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, 'Conflicting Piano'):
+            check(rows)
+        extra.unlink()
+        (self.root / kernel['modules'][0]['path']).write_bytes(b'other kernel')
+        with self.assertRaisesRegex(ValueError, 'Rootfs module differs'):
+            check(rows)
+
+    @patch.dict(os.environ, SUNUEFI_TARGET='miro')
+    @unittest.skipUnless(all(shutil.which(t) for t in ('dtc', 'mkfs.vfat', 'mcopy')), 'DT and FAT tools required')
+    def test_miro_kbuild_board_survives_esp_and_sparse_packaging(self):
+        from build_piano_full_kernel import MIRO_DTB_BASE, MIRO_OVERRIDES
+        from package.miro_dtb import seal_board
+        import package_sparse_images as sparse
+        source = pr.ROOT / 'build/kernels/release/arch/arm64/boot/dts' / MIRO_DTB_BASE
+        if not source.is_file():
+            self.skipTest('Requires the Kbuild base DTB')
+        self.write_manifest(self.uefi.parent, self.miro_firmware())
+        manifest, meta, entries = self.miro_bootstrap()
+        release = manifest['kernel_release']
+        dtb = seal_board(source, self.kernel, release)
+        self.args.dtb = self.kernel / 'board.dtb'
+        installed = self.root / 'usr/lib' / ('linux-image-' + release) / 'piano/board.dtb'
+        installed.parent.mkdir(parents=True)
+        shutil.copyfile(self.args.dtb, installed)
+        config = self.kernel / 'config'
+        config.write_text(''.join(f'{name}={value}\n' for name, value in MIRO_OVERRIDES.items() if value != 'n'))
+        manifest.update(pr.record(self.kernel / 'manifest.json'), board_target='miro', dtb=dtb,
+                        status='HOST_BUILT_FULL_CANDIDATE_NOT_HARDWARE_VERIFIED', config_sha256=pr.sha(config))
+        self.write_manifest(self.kernel, manifest)
+        self.initrd.write_bytes(gzip.compress(make_newc(entries), mtime=0))
+        identity = {'kernel_release': release, 'kernel_manifest_sha256': pr.sha(self.kernel / 'manifest.json'),
+                    'root_policy': manifest['root_policy']}
+        meta.update(identity, initramfs_sha256=pr.sha(self.initrd))
+        self.write_manifest(self.initrd.parent, meta)
+        self.args.esp_only = True
+        self.args.esp_size_mib = 512
+        with self.assertRaisesRegex(ValueError, 'same miro build'):
+            pr.package(self.args)
+        self.write_manifest(self.root.parent, {**identity, 'initramfs': meta})
+        installed.write_bytes(b'other board')
+        with self.assertRaisesRegex(ValueError, 'kernel-install'):
+            pr.package(self.args)
+        shutil.copyfile(self.args.dtb, installed)
+        result = pr.package(self.args)
+        self.assertEqual(result['board_target'], 'miro')
+        self.assertEqual(set(result['files']), {'MiroUEFI-product.img', 'esp.img'})
+        self.assertEqual(pr.sha(self.args.output / self.uefi.name), pr.sha(self.uefi))
+        exported = sparse.package(self.args.output, self.base / 'sparse', release_kernel=self.kernel)
+        self.assertEqual(exported['boot_dtb_sha256'], pr.sha(installed))
 
     def test_extract_thermal_zones_preserves_comments_and_strings(self):
         node = '''thermal-zones {

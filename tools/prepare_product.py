@@ -236,9 +236,13 @@ def fix_product_low_heap(text,dtb):
     old='  {"DBI_Dump", 0xB81C0000, 0x5770000, NoHob, 1, 0x2, 7, UNCACHED_UNBUFFERED_XN},'
     if text.count(old)!=1:raise ValueError('Unexpected original DBI owner row')
     text=text.replace(old,old.replace('0x2, 7,','0x2, 0,'))
-    return text,{'phase':'COLD_BOOT_ONLY','named_hob_arena':{'base':0xBD980000,'end':0xD4E23000},
+    heap_start = 0xBD930000 if vendor_inputs.TARGET == 'miro' else 0xBD980000
+    excluded = [[0xD4E23000,0xD5100000]]
+    if heap_start > 0xBD930000:
+        excluded.insert(0,[0xBD930000,heap_start])
+    return text,{'phase':'COLD_BOOT_ONLY','named_hob_arena':{'base':heap_start,'end':0xD4E23000},
                  'upper_resource':{'base':0xD5100000,'end':0xD8000000},
-                 'excluded_from_phit_allocator_and_cpu_map':[[0xBD930000,0xBD980000],[0xD4E23000,0xD5100000]],
+                 'excluded_from_phit_allocator_and_cpu_map':excluded,
                  'other_native_cache_attributes_changed':False,'high_ddr_added':False}
 
 

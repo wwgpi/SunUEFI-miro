@@ -4,7 +4,9 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import struct
+import subprocess
 
 MIB = 1024 * 1024
 MAGIC = 0xed26ff3a
@@ -62,8 +64,57 @@ def convert(source, destination, block_size=4096):
             'format': 'android-sparse', 'block_bytes': block_size}
 
 
-def package(bundle, output):
-    record = json.loads((bundle / 'manifest.json').read_text())
+def verify_miro_bls(esp, record, kernel):
+    """Check the default release entry against the kernel selected by the shared job."""
+    manifest = (kernel / 'manifest.json').read_bytes()
+    sealed = json.loads(manifest)
+    release = record['kernel_release']
+    if (record.get('board_target') != 'miro' or record.get('boot_layout') != 'bls' or
+            sealed.get('board_target') != 'miro' or sealed.get('kernel_release') != release or
+            not re.fullmatch(r'[A-Za-z0-9._+-]{1,128}', release) or
+            record.get('kernel_manifest_sha256') != hashlib.sha256(manifest).hexdigest()):
+        raise ValueError('Expected a miro BLS bundle from this kernel build')
+    board = kernel / 'board.dtb'
+    dtb = sealed.get('dtb') or {}
+    expected = digest(board)
+    if (dtb.get('target') != 'miro' or dtb.get('kernel_release') != release or
+            dtb.get('sha256') != expected or record.get('boot_dtb_sha256') != expected or
+            record.get('components', {}).get('dtb', {}).get('sha256') != expected):
+        raise ValueError('Release device tree differs from the selected miro kernel')
+
+    def read_fat(path, *, text=False):
+        with subprocess.Popen(['mcopy', '-i', esp, '::' + path, '-'], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as copy:
+            result = (copy.stdout.read().decode('utf-8').splitlines() if text else
+                      hashlib.file_digest(copy.stdout, 'sha256').hexdigest())
+        if copy.returncode:
+            raise ValueError('Cannot read ESP file: ' + path)
+        return result
+
+    entry = read_fat(f'/loader/entries/linux-{release}.conf', text=True)
+    base = '/linux/' + release + '/'
+    for key, filename in (('linux', 'linux'), ('initrd', 'initrd'), ('devicetree', 'board.dtb')):
+        paths = [fields[1:] for line in entry if (fields := line.split()) and fields[0].lower() == key]
+        if paths != [[base + filename]]:
+            raise ValueError('Mismatched BLS entry: ' + key)
+    if read_fat(base + 'board.dtb') != expected:
+        raise ValueError('ESP contains a different device tree from the selected miro kernel')
+    components = record['components']
+    image = sealed.get('image', {}).get('sha256')
+    if image != components.get('kernel', {}).get('sha256') or read_fat(base + 'linux') != image:
+        raise ValueError('ESP kernel differs from the selected miro kernel')
+    if read_fat(base + 'initrd') != components.get('initramfs', {}).get('sha256'):
+        raise ValueError('ESP initrd differs from the miro bundle')
+    options = [line.split(maxsplit=1)[1:] for line in entry if line.split() and line.split()[0].lower() == 'options']
+    if not sealed.get('command_line') or options != [[sealed['command_line']]]:
+        raise ValueError('BLS options differ from the selected miro kernel')
+    return {'board_target': 'miro', 'boot_dtb_sha256': expected,
+            'kernel_manifest_sha256': record['kernel_manifest_sha256']}
+
+
+def package(bundle, output, *, release_kernel=None):
+    raw_manifest = (bundle / 'manifest.json').read_bytes()
+    record = json.loads(raw_manifest)
     if (bundle / '.incomplete').exists():
         raise ValueError('Input bundle is incomplete')
     if 'esp.img' not in record['files']:
@@ -72,10 +123,13 @@ def package(bundle, output):
     for name in names:
         if not (bundle / name).is_file():
             raise ValueError('Missing source image declared by bundle: ' + name)
-    output.mkdir(parents=True, exist_ok=False)
     result = {'schema_version': 1, 'format': 'android-sparse', 'files': {},
               'kernel_release': record['kernel_release'],
-              'source_manifest_sha256': digest(bundle / 'manifest.json')}
+              'source_manifest_sha256': hashlib.sha256(raw_manifest).hexdigest()}
+    # The standalone converter must still work without the build tree or mtools.
+    if release_kernel is not None:
+        result.update(verify_miro_bls(bundle / 'esp.img', record, release_kernel))
+    output.mkdir(parents=True, exist_ok=False)
     for name in names:
         source = bundle / name
         expected = record['files'][name]

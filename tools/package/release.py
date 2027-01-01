@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 from prepare_steamos_rootfs import download
+from package.miro_dtb import target_name
 
 
 def shared_stub(record, *, boot=False):
@@ -43,22 +44,25 @@ def prepare_stub(record, folder, *, boot=False):
     return stub
 
 
-def main(argv):
-    record = json.loads((ROOT / 'config/release.json').read_text())
-    kernel = record['kernel']
+def board_args(kernel):
+    if target_name() == 'miro':
+        return ['--uefi', 'artifacts/product/MiroUEFI-product.img',
+                '--dtb', 'artifacts/kernels/release/board.dtb']
     source = json.loads((ROOT / 'build/release/source-manifest.json').read_text())
-    args = ['python3', 'tools/package_release.py',
-            '--uefi', 'artifacts/product/' +
-            ('MiroUEFI-product.img'
-             if os.environ.get('SUNUEFI_TARGET', 'miro') == 'miro'
-             else 'PianoUEFI-product.img'),
-            '--kernel', 'artifacts/kernels/release',
-            '--kernel-source', source['worktree'],
-            '--dtb', 'vendor/piano-linux/board.dtb',
+    args = ['--uefi', 'artifacts/product/PianoUEFI-product.img',
+            '--kernel-source', source['worktree'], '--dtb', 'vendor/piano-linux/board.dtb',
             '--cpu-model-overlay', kernel['cpu_model_overlay'],
             '--panel-vendor', kernel['preferred_display_mode']['panel_vendor']]
     for overlay in kernel['additional_dtb_overlays']:
         args += ['--dtb-overlay', overlay]
+    return args
+
+
+def main(argv):
+    record = json.loads((ROOT / 'config/release.json').read_text())
+    kernel = record['kernel']
+    args = ['python3', 'tools/package_release.py', '--kernel', 'artifacts/kernels/release',
+            *board_args(kernel)]
     uki = any(value == '--boot-layout=uki' or
               (value == '--boot-layout' and index + 1 < len(argv) and argv[index + 1] == 'uki')
               for index, value in enumerate(argv))
