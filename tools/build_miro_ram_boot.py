@@ -390,6 +390,7 @@ def build_miro_dtb(src_dtb: Path, out_dtb: Path, work_dir: Path) -> None:
 			}};
 		}};
 		remoteproc@6800000 {{
+			firmware-name = "adsp.mdt", "adsp_dtb.mdt";
 			glink-edge {{
 				gpr {{
 					service@1 {{
@@ -405,6 +406,9 @@ def build_miro_dtb(src_dtb: Path, out_dtb: Path, work_dir: Path) -> None:
 					}};
 				}};
 			}};
+		}};
+		remoteproc@32300000 {{
+			firmware-name = "cdsp.mdt", "cdsp_dtb.mdt";
 		}};
 	}};
 	audio-codec {{

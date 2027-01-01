@@ -15,6 +15,7 @@ DISPLAY = SOC + 'display-subsystem@ae00000'
 PANEL = DISPLAY + '/dsi@ae94000/panel@0'
 TOUCH = SOC + 'geniqup@ac0000/spi@a88000/touchscreen@0'
 ADSP = SOC + 'remoteproc@6800000'
+CDSP = SOC + 'remoteproc@32300000'
 TLMM = SOC + 'pinctrl@f100000'
 FB = '/chosen/framebuffer@fc800000'
 RAILS = {'l2g': b'vreg_l2g_1p8\0', 'l13b': b'vreg_l13b_3p0\0', 'l12b': b'vreg_l12b_1p8\0'}
@@ -58,7 +59,7 @@ def prepare_base(raw):
             'use the matching Kbuild sm8750-xiaomi-piano.dtb, not the tablet ESP or Android DTB')
     require(max(parsed['phandles'], default=0) < 0x7f00, 'base conflicts with board phandles')
     for path in ('/reserved-memory/adspslpi@9ee00000', '/reserved-memory/xbl-ramdump@b8000000',
-                 SOC + 'ufs@1d84000', SOC + 'usb@a600000', ADSP):
+                 SOC + 'ufs@1d84000', SOC + 'usb@a600000', ADSP, CDSP):
         require(path in tree, 'missing base node ' + path)
     # The board id differs from the tablet. Do not import a captured bootargs,
     # memory node, DMA mapping, phandle or live register value from Android.
@@ -137,8 +138,14 @@ def validate_board(raw):
 
     expect('/', compatible=b'xiaomi,miro\0qcom,sm8750\0qcom,sun\0', **{'chassis-type': b'handset\0'})
     reference = firmware_reference()
-    stock = read_fdt(reference)['tree']['/']
-    expect('/', **{key: stock[key] for key in ('qcom,board-id', 'qcom,msm-id')})
+    stock = read_fdt(reference)['tree']
+    expect('/', **{key: stock['/'][key] for key in ('qcom,board-id', 'qcom,msm-id')})
+    # The PAS loader needs the DSP image and its DTB in this order. The
+    # Debian initramfs hook copies the phone's split images at firmware root.
+    for path, vendor_node in ((ADSP, '/soc/remoteproc-adsp@03000000'),
+                               (CDSP, '/soc/remoteproc-cdsp@32300000')):
+        expect(path, status=b'okay\0', **{'firmware-name': stock[vendor_node]['firmware-name']})
+    expect(SOC + 'gpu@3d00000/zap-shader', **{'firmware-name': b'qcom/gen80000_zap.mbn\0'})
     expect('/reserved-memory', ranges=b'')
     count = validate_memory(raw, reference)
     adsp = provider(ADSP, 'memory-region')

@@ -194,7 +194,8 @@ class ReleasePackageTests(unittest.TestCase):
     @unittest.skipUnless(all(shutil.which(t) for t in ('dtc', 'mkfs.vfat', 'mcopy')), 'DT and FAT tools required')
     def test_miro_kbuild_board_survives_esp_and_sparse_packaging(self):
         from build_piano_full_kernel import MIRO_DTB_BASE, MIRO_OVERRIDES
-        from package.miro_dtb import seal_board
+        from compose_piano_dtb import read_fdt, write_fdt
+        from package.miro_dtb import ADSP, CDSP, seal_board, validate_board
         import package_sparse_images as sparse
         source = pr.ROOT / 'build/kernels/release/arch/arm64/boot/dts' / MIRO_DTB_BASE
         if not source.is_file():
@@ -204,6 +205,14 @@ class ReleasePackageTests(unittest.TestCase):
         release = manifest['kernel_release']
         dtb = seal_board(source, self.kernel, release)
         self.args.dtb = self.kernel / 'board.dtb'
+        for path, stem in ((ADSP, 'adsp'), (CDSP, 'cdsp')):
+            with self.subTest(dsp=stem):
+                parsed = read_fdt(self.args.dtb.read_bytes())
+                node = parsed['tree'][path]
+                self.assertEqual(node['firmware-name'], f'{stem}.mdt\0{stem}_dtb.mdt\0'.encode())
+                node['firmware-name'] = f'qcom/sm8750/{stem}.mbn\0qcom/sm8750/{stem}_dtb.mbn\0'.encode()
+                with self.assertRaisesRegex(ValueError, 'firmware-name'):
+                    validate_board(write_fdt(parsed))
         installed = self.root / 'usr/lib' / ('linux-image-' + release) / 'piano/board.dtb'
         installed.parent.mkdir(parents=True)
         shutil.copyfile(self.args.dtb, installed)
