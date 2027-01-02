@@ -22,11 +22,15 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   kernel:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
+    outputs:
+      run_id: ${{ steps.previous.outputs.run_id || github.run_id }}
+      source_sha: ${{ steps.previous.outputs.source_sha || github.sha }}
     env:
       SUNUEFI_TARGET: miro
     steps:
@@ -34,7 +38,30 @@ jobs:
         with:
           persist-credentials: false
           submodules: false
+          fetch-depth: 8
+      - name: Reuse a matched kernel and package set for rootfs-only repairs
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          while read -r run sha; do
+            git cat-file -e "$sha^{commit}" 2>/dev/null || continue
+            git merge-base --is-ancestor "$sha" HEAD || continue
+            git diff --quiet "$sha" HEAD -- . ':!tools/assemble_rootfs.py' \
+              ':!tests/unit/test_assemble_rootfs.py' ':!.github/workflows/miro-linux.yml' || continue
+            if git diff --quiet "$sha" HEAD -- tools/assemble_rootfs.py; then continue; fi
+            gh api "$api/runs/$run/jobs" --jq '.jobs[] | select(.name == "kernel") | .conclusion' | grep -qx success || continue
+            names=$(gh api "$api/runs/$run/artifacts" --jq '.artifacts[] | select(.expired == false and .digest != null) | .name')
+            grep -qx miro-linux-arm64 <<<"$names" && grep -qx miro-linux-debian <<<"$names" || continue
+            echo "Using kernel and Debian packages from run $run ($sha)"
+            printf 'run_id=%s\nsource_sha=%s\n' "$run" "$sha" >> "$GITHUB_OUTPUT"
+            break
+          done < <(gh api "$api/workflows/miro-linux.yml/runs?branch=$GITHUB_REF_NAME&event=push&per_page=8" \
+            --jq '.workflow_runs[] | select(.status == "completed" and .head_repository.id == .repository.id) | "\(.id) \(.head_sha)"')
       - name: Prepare the pinned builder
+        if: ${{ !steps.previous.outputs.run_id }}
         run: |
           set -euo pipefail
           mkdir -p delivery build/ccache
@@ -42,6 +69,7 @@ jobs:
           python3 tools/build_container.py
           df -h .
       - name: Build Linux, its modules and the phone device tree
+        if: ${{ !steps.previous.outputs.run_id }}
         run: |
           set -euo pipefail
           docker run --rm -i -v "$PWD:/workspace" -w /workspace \
@@ -71,6 +99,7 @@ jobs:
           (cd delivery && sha256sum * > SHA256SUMS)
           BUILD
       - name: Keep verified kernel inputs independently of distribution packaging
+        if: ${{ !steps.previous.outputs.run_id }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: miro-linux-arm64
@@ -79,6 +108,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Build Debian packages from this exact kernel
+        if: ${{ !steps.previous.outputs.run_id }}
         run: |
           set -euo pipefail
           ./build.sh sources --group kernel
@@ -92,6 +122,7 @@ jobs:
           ./build.sh linux-package --format debian --output artifacts/packages/kernel/debian
           BUILD
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !steps.previous.outputs.run_id }}
         with:
           name: miro-linux-debian
           path: |
@@ -107,6 +138,8 @@ jobs:
     timeout-minutes: 120
     env:
       SUNUEFI_TARGET: miro
+      KERNEL_SHA: ${{ needs.kernel.outputs.source_sha }}
+      KERNEL_RUN: ${{ needs.kernel.outputs.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -116,17 +149,21 @@ jobs:
         with:
           name: miro-linux-arm64
           path: delivery
+          github-token: ${{ github.token }}
+          run-id: ${{ env.KERNEL_RUN }}
           digest-mismatch: error
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: miro-linux-debian
           path: artifacts/packages/kernel/debian
+          github-token: ${{ github.token }}
+          run-id: ${{ env.KERNEL_RUN }}
           digest-mismatch: error
       - name: Verify the inputs from this run
         run: |
           set -euo pipefail
           (cd delivery && sha256sum --check --strict SHA256SUMS)
-          test "$(<delivery/commit.txt)" = "$GITHUB_SHA"
+          test "$(<delivery/commit.txt)" = "$KERNEL_SHA"
           mkdir -p artifacts/kernels/release
           tar --zstd -xf delivery/kernel.tar.zst -C artifacts/kernels/release
           for file in manifest.json config board.dtb; do
@@ -137,7 +174,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -i --privileged -v "$PWD:/workspace" -w /workspace \
-            -e SUNUEFI_TARGET sunuefi-builder bash -eu -o pipefail <<'BUILD'
+            -e SUNUEFI_TARGET -e KERNEL_RUN -e GITHUB_SHA sunuefi-builder bash -eu -o pipefail <<'BUILD'
           export PYTHONPATH=/workspace/tools LC_ALL=C.UTF-8
           python3 -m venv .venv
           . .venv/bin/activate
@@ -147,9 +184,9 @@ jobs:
           test -x "$root/usr/lib/systemd/systemd"
           chroot "$root" systemctl mask ssh.service ssh.socket
           mkdir base
-          cp delivery/commit.txt base/
+          printf '%s\n' "$GITHUB_SHA" >base/commit.txt
           python3 -B - <<'PY'
-          import json, subprocess
+          import json, os, subprocess
           from pathlib import Path
           from package.kernel import debian_identity, install, sha
           root = Path('build/distros/debian-gnome/rootfs')
@@ -179,6 +216,7 @@ jobs:
               if sha(root / 'usr' / module['path']) != module['sha256']:
                   raise ValueError('Installed module differs: ' + module['path'])
           info = dict(status='MIRO_DEBIAN_BASE_NEEDS_LOCAL_FIRMWARE', device_ready=False,
+                      kernel_run=int(os.environ['KERNEL_RUN']), kernel_source_sha=Path('delivery/commit.txt').read_text().strip(),
                       kernel_release=release, kernel_manifest_sha256=sha(kernel / 'manifest.json'),
                       package_manifest_sha256=sha(packages / 'manifest.json'), dtb_sha256=sha(dtb),
                       verified_modules=len(manifest['modules']), installed_packages=sorted(native['packages']))
