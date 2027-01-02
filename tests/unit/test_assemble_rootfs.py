@@ -122,6 +122,23 @@ class AssembleTests(unittest.TestCase):
         self.assertFalse(tool.apt_available('')); self.assertFalse(tool.apt_available('Candidate: (none)\n'))
         self.assertTrue(tool.apt_available('  Candidate: 1.2-3\n'))
 
+    def test_debootstrap_proc_replaces_only_the_docker_placeholder(self):
+        proc = self.root / 'proc'
+        proc.symlink_to('/proc', target_is_directory=True)
+        tool.prepare_debootstrap_proc(self.root)
+        self.assertFalse(proc.is_symlink())
+        self.assertTrue(proc.is_dir())
+        self.assertEqual(list(proc.iterdir()), [])
+        tool.prepare_debootstrap_proc(self.root)
+        proc.rmdir()
+        for target in ('../proc', '/sys', '/proc/self'):
+            with self.subTest(target=target):
+                proc.symlink_to(target, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, 'Unexpected debootstrap'):
+                    tool.prepare_debootstrap_proc(self.root)
+                self.assertTrue(proc.is_symlink())
+                proc.unlink()
+
     def test_tar_parent_symlink_escape_is_rejected_before_extract(self):
         archive = self.root / 'bad.tar'
         with tarfile.open(archive, 'w') as tar:

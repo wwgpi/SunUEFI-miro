@@ -39,6 +39,17 @@ def inside(root, path):
     return path
 
 
+def prepare_debootstrap_proc(root):
+    # In Docker, debootstrap's first stage leaves /proc -> /proc. unshare
+    # mounts a private procfs before the second stage can replace that link.
+    proc = root / 'proc'
+    if proc.is_symlink():
+        if os.readlink(proc) != '/proc':
+            raise ValueError('Unexpected debootstrap /proc symlink')
+        proc.unlink()
+    proc.mkdir(exist_ok=True)
+
+
 def apt_available(text):
     match = re.search(r'^\s*Candidate:\s*(\S+)', text, re.M)
     return bool(match and match[1] != '(none)')
@@ -252,9 +263,7 @@ def execute(result, *, defer_denial=False):
             if not qemu or not entry.is_file() or 'enabled' not in entry.read_text(): raise ValueError('x86 build needs qemu-aarch64-static and enabled binfmt')
             (root / 'usr/bin').mkdir(parents=True, exist_ok=True); shutil.copy2(qemu, root / 'usr/bin/qemu-aarch64-static')
         if profile['backend'] == 'debootstrap':
-            proc = root / 'proc'
-            if proc.is_symlink(): raise ValueError('Guest virtual mountpoint is a symlink')
-            proc.mkdir(exist_ok=True)
+            prepare_debootstrap_proc(root)
             guest(['/debootstrap/debootstrap', '--second-stage'])
         release = dict(re.findall(r'^([A-Z_]+)=(.*)$', guest_resolve(root, '/etc/os-release').read_text(), re.M))
         allowed = {'arch', 'archarm', 'archlinuxarm'} if profile['id'] == 'arch' else {profile['id']}
@@ -264,7 +273,7 @@ def execute(result, *, defer_denial=False):
             raise ValueError('Imported base package manager is not AArch64')
         for name, kind, options in (('proc', 'proc', ''), ('sys', 'sysfs', 'ro'), ('dev', 'tmpfs', ''), ('run', 'tmpfs', '')):
             path = root / name
-            if path.is_symlink(): raise ValueError('Guest virtual mountpoint is a symlink')
+            if path.is_symlink(): raise ValueError(f'Guest virtual mountpoint /{name} is a symlink')
             path.mkdir(exist_ok=True); run(['mount', '-t', kind, *(['-o', options] if options else []), kind, path]); mounted.append(path)
         for name, major, minor in (('null', 1, 3), ('zero', 1, 5), ('random', 1, 8), ('urandom', 1, 9), ('tty', 5, 0)):
             run(['mknod', '-m', '666', root / 'dev' / name, 'c', str(major), str(minor)])
